@@ -109,7 +109,7 @@ def process_data(
 
 
 if __name__ == "__main__":
-    # Command: uv run python -m Kitsune.prepare_data --dataset darpa2000 --scenario s1_inside
+    # Command: uv run python -m Kitsune.prepare_deepchronos_features --dataset darpa2000 --scenario s1_inside
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, default="aitv2")
@@ -124,7 +124,7 @@ if __name__ == "__main__":
     data_path = Path("data/interim") / args.dataset / args.scenario / "flows_labeled" / "all_flows_statistical.csv"
     train_size = 0.7
 
-    out_dir = Path("data/kitsune") / args.dataset / args.scenario
+    out_dir = Path("data/kitsune") / args.dataset / args.scenario / "deepchronos_features"
     process_data(
         data_path=data_path,
         out_dir=out_dir,

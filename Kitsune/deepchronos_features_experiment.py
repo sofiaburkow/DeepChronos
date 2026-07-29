@@ -132,15 +132,7 @@ def main(
 
 
 if __name__ == "__main__":
-    # Command: uv run python -m Kitsune.msa_experiment
-
-    # parser = argparse.ArgumentParser()
-    # parser.add_argument("--dataset", type=str, default="aitv2")
-    # parser.add_argument("--scenario", type=str, default="santos")
-    # args = parser.parse_args()
-
-    # dataset = args.dataset
-    # scenario = args.scenario
+    # Command: uv run python -m Kitsune.deepchronos_features_experiment
     
     options = {
         # ("darpa2000", "s1_inside"),
@@ -151,8 +143,8 @@ if __name__ == "__main__":
 
     for (dataset, scenario) in options:
         print(f"\n=== Running KitNET on {dataset} - {scenario} ===")
-        data_dir = Path("data/kitsune/") / dataset / scenario
-        out_dir = Path("experiments/") / dataset / scenario / "kitsune"
+        data_dir = Path("data/kitsune/") / dataset / scenario / "deepchronos_features"
+        out_dir = Path("experiments/") / dataset / scenario / "kitsune" /"deepchronos_features"
 
         if dataset == "darpa2000":
             classes = [0, 1, 2, 3, 4, 5]

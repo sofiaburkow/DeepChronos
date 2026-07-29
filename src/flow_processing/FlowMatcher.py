@@ -24,6 +24,9 @@ class FlowMatcher:
     @staticmethod
     def canonical_key(src_ip, sport, dst_ip, dport):
 
+        # print(f"src_ip: {src_ip}, sport: {sport}, dst_ip: {dst_ip}, dport: {dport}")
+        # print(f"src_ip type: {type(src_ip)}, sport type: {type(sport)}, dst_ip type: {type(dst_ip)}, dport type: {type(dport)}")
+        
         left = (src_ip, int(sport))
         right = (dst_ip, int(dport))
 
@@ -47,24 +50,7 @@ class FlowMatcher:
         print(f"Building flow index from {labels_file}...")
 
         df = pd.read_csv(labels_file)
-
-        pcap_start = 1642080045.726471
-        pcap_end = 1642085572.962172
-
-        overlap = df[
-            (df["end_time_match"] >= pcap_start) &
-            (df["start_time_match"] <= pcap_end)
-        ]
-
-        print(len(overlap))
-        print(overlap.head())
-
-        print(df["start_time_match"].min())
-        print(df["start_time_match"].max())
-
-        print(df["end_time_match"].min())
-        print(df["end_time_match"].max())
-
+        
         for _, flow in df.iterrows():
 
             key = self.canonical_key(
@@ -86,15 +72,7 @@ class FlowMatcher:
             self.flow_index[key].sort(key=lambda x: x["start"])
         
         print(f"Flow index built with {len(self.flow_index)} unique flow keys.")
-
-        first_key = next(iter(self.flow_index))
-
-        print("Example indexed key:")
-        print(first_key)
-
-        print("Example flow:")
-        print(self.flow_index[first_key][0])
-    
+        
 
     def match_packet(
         self,
