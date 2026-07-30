@@ -1,4 +1,3 @@
-from operator import index
 import os
 import subprocess
 import sys
@@ -9,37 +8,35 @@ import pandas as pd
 
 from .netStat import netStat
 
-from src.flow_processing.FlowMatcher import FlowMatcher
-
 
 class KitsuneFeatures:
 
     def __init__(
             self, 
-            scenario,
             pcap_path, 
-            csv_path, 
-            netflows_path, 
+            csv_path,  
             limit=np.inf
         ):
 
-        self.scenario = scenario
         self.pcap_path = pcap_path
         self.csv_path = csv_path
-        self.netflows_path = netflows_path
 
         self.limit = limit
         self.parse_type = None #unknown
         self.curPacketIndx = 0
         self.csvin = None #used for parsing CSV file
 
-        if self.scenario == "santos":
-            self.sim_start = pd.Timestamp("2022-01-14 00:00")
-            self.sim_end   = pd.Timestamp("2022-01-18 00:00")
-
         self.__prep__()
+        self.__sanity_check__()
 
-        self.matcher = FlowMatcher(netflows_path)
+        # To keep track of the distribution of attack phases in the dataset
+        self.phase_distribution = {
+            0: 0,  # benign
+            1: 0,  # exfiltration
+            2: 0,  # reconnaissance
+            3: 0,  # exploitation
+            4: 0,  # cracking
+        }
 
         ### Prep Feature extractor (AfterImage) ###
         maxHost = 100000000000
@@ -61,7 +58,7 @@ class KitsuneFeatures:
 
     def __prep__(self):
         # Parse pcap to csv if csv does not exist
-        print(f"Parsing pcap to csv for scenario: {self.scenario}...")
+        print(f"Parsing pcap to csv...")
         if os.path.isfile(self.csv_path):
             self.parse_type = "csv"
             print(f"CSV file already exists. Ready for processing.")
@@ -79,25 +76,6 @@ class KitsuneFeatures:
         num_lines = sum(1 for _ in open(self.csv_path))
         print(f"Total lines in CSV: {num_lines}")
 
-        # Trim CSV to simulation period if needed
-        print(f"Trimming CSV to simulation period...")
-        self.csv_sim_path = f"{self.csv_path[:-4]}_sim.csv"
-        if os.path.isfile(self.csv_sim_path):
-            print(f"Simulation CSV file already exists: {self.csv_sim_path}. Skipping trimming.")
-        else:
-            df_full = pd.read_csv(self.csv_path)
-            print(f"Total flows: {len(df_full)}")
-            
-            df_full["time_dt"] = pd.to_datetime(df_full["frame.time_epoch"], unit="s")
-            df_sim = df_full[(df_full["time_dt"] >= self.sim_start) & (df_full["time_dt"] <= self.sim_end)]
-            print(f"Total flows in simulation period: {len(df_sim)}")
-
-            df_sim.to_csv(self.csv_sim_path, index=False)
-            print(f"Trimmed CSV saved to: {self.csv_sim_path}")
-        
-        num_lines_sim = sum(1 for _ in open(self.csv_sim_path))
-        print(f"Total lines in simulation CSV: {num_lines_sim}")
-
         ### open readers ##
         if self.parse_type == "csv":
             maxInt = sys.maxsize
@@ -112,8 +90,8 @@ class KitsuneFeatures:
                     maxInt = int(maxInt / 10)
                     decrement = True
 
-            self.limit = min(self.limit, num_lines_sim-1)
-            self.csvinf = open(self.csv_sim_path, 'rt', encoding="utf8")
+            self.limit = min(self.limit, num_lines-1)
+            self.csvinf = open(self.csv_path, 'rt', encoding="utf8")
             self.csvin = csv.reader(self.csvinf, delimiter=',')
             row = self.csvin.__next__() #move iterator past header
 
@@ -131,21 +109,40 @@ class KitsuneFeatures:
         subprocess.call(cmd,shell=True)
         print("tshark parsing complete. File saved as: "+self.csv_path)
 
-    
+
+    def __sanity_check__(self):
+        if not os.path.isfile(self.csv_path):
+            raise FileNotFoundError("CSV file not found")
+        
+        df = pd.read_csv(self.csv_path)
+
+        # Print label counts
+        label_counts = df["label"].value_counts()
+        print("Label counts:")
+        for label, count in label_counts.items():
+            print(f"  {label}: {count:,}")
+
+        # Print phase counts
+        phase = df["phase"].value_counts()
+        print("Attack phase counts:")
+        for phase, count in phase.items():
+            print(f"  Phase {phase}: {count:,}")
+
+
     def get_next_vector(self):
         if self.curPacketIndx == self.limit:
             if self.parse_type == 'csv':
-                self.csvin.close()
+                self.csvinf.close()
             return [], None
 
         ### Parse next packet ###
         if self.parse_type == "csv":
             row = self.csvin.__next__()
+
+            label = row[-3]
+            phase = row[-2]
+
             IPtype = np.nan
-            
-            sport = None
-            dport = None
-            transport = None
 
             timestamp = row[1]
             framelen = row[2]
@@ -179,92 +176,40 @@ class KitsuneFeatures:
                 elif srcIP + srcproto + dstIP + dstproto == '':  # some other protocol
                     srcIP = row[3]  # src MAC
                     dstIP = row[4]  # dst MAC
-            
-            # For label matching
-            if row[7] != "":           # tcp.srcport
-                transport = "tcp"
-                sport = int(float(row[7]))
-                dport = int(float(row[8]))
-            elif row[9] != "":         # udp.srcport
-                transport = "udp"
-                sport = int(float(row[9]))
-                dport = int(float(row[10]))
 
         else:
             return [], None
 
         self.curPacketIndx = self.curPacketIndx + 1
-        
-        if transport is not None:
-            match = self.matcher.match_packet(
-                srcIP,
-                dstIP,
-                sport,
-                dport,
-                float(timestamp),
-            )
 
-        else:
-            match = None
-
-        label = match["label"] if match else "benign"
-        attack_phase = self._label_to_attack_phase(label)
-
-        if attack_phase != 0:
-            print(f"Packet {self.curPacketIndx}: {label}")
-            print(f"Attack phase: {attack_phase}")
+        self.phase_distribution[int(phase)] += 1
+    
+        if self.curPacketIndx % 100000 == 0:
+            print(f"Phase distribution after {self.curPacketIndx} packets: {self.phase_distribution}")
 
         ### Extract Features
         try:
             return self.nstat.updateGetStats(IPtype, srcMAC, dstMAC, srcIP, srcproto, dstIP, dstproto,
                                                  int(framelen),
-                                                 float(timestamp)), attack_phase
+                                                 float(timestamp)), phase
         except Exception as e:
             print(e)
             return [], None
         
+        
     def get_num_features(self):
         return len(self.nstat.getNetStatHeaders())
     
-
-    def _label_to_attack_phase(self, label):
-        exfil_labels = ['data exfiltration']
-        recon_labels = ['dns_brute_force_start', 'host_discover_local', 'host_discover_dmz', 'service_scan', 'wpscan', 'dirb_scan']
-        cracking_labels = ['online_cracking']
-
-        # Exploit labels: exact matches and prefix matches
-        exact_exploit_labels = ['upload_rce_shell', 'clear']
-        exploit_prefixes = (
-            "check",
-            "list",
-            "read",
-            "dump",
-        )
-
-        if label in exfil_labels:
-            return 1
-        elif label in recon_labels:
-            return 2
-        elif label in exact_exploit_labels or label.startswith(exploit_prefixes):
-            return 3
-        elif label in cracking_labels:
-            return 4
-        else: # benign or unknown
-            return 0
 
 if __name__ == "__main__":
     # uv run python -m Kitsune.KitsuneFeatures
 
     dataset = "aitv2"
     scenario = "santos"
-
     pcap_path = f"data/raw/{dataset}/{scenario}_merged_pcaps/merged_sorted.pcap"
-    csv_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/tshark.csv"
-    netflows_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/all_netflows.csv"
+    csv_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/tshark_labeled_sim_test.csv"
 
     KitsuneFeatures(
-        scenario=scenario,
         pcap_path=pcap_path, 
         csv_path=csv_path, 
-        netflows_path=netflows_path
     )

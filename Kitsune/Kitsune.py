@@ -25,22 +25,14 @@ from .KitNET.KitNET import KitNET
 # SOFTWARE.
 
 class Kitsune:
-    def __init__(self,dataset,scenario,limit,max_autoencoder_size=10,FM_grace_period=None,AD_grace_period=10000,learning_rate=0.1,hidden_ratio=0.75,):
+    def __init__(self,pcap_path,csv_path,limit,max_autoencoder_size=10,FM_grace_period=None,AD_grace_period=10000,learning_rate=0.1,hidden_ratio=0.75,):
         #init packet feature extractor (AfterImage)
 
-        pcap_path = f"data/raw/{dataset}/{scenario}_merged_pcaps/merged_sorted.pcap"
-        csv_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/tshark.csv"
-        netflows_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/all_netflows.csv"
-
         self.FE = KitsuneFeatures(
-            scenario=scenario,
             pcap_path=pcap_path, 
             csv_path=csv_path, 
-            netflows_path=netflows_path,
             limit=limit
         )
-
-        # self.FE = FE(file_path,limit)
 
         #init Kitnet
         self.AnomDetector = KitNET(self.FE.get_num_features(),max_autoencoder_size,FM_grace_period,AD_grace_period,learning_rate,hidden_ratio)

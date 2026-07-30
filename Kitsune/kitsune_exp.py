@@ -28,8 +28,7 @@ def compute_dynamic_threshold(stable_benign_scores, alpha=0.01):
 
 def main(
         dataset,
-        scenario, 
-        out_dir,
+        scenario,
         classes,
         true_classes,
         m=10,
@@ -39,9 +38,12 @@ def main(
 
     # KitNET params:
     maxAE = 10 #maximum size for any autoencoder in the ensemble layer
-    csv_sim_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/tshark_sim.csv"
+    pcap_path = f"data/raw/{dataset}/{scenario}_merged_pcaps/merged_sorted.pcap"
+    csv_sim_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/tshark_labeled_sim.csv"
+    out_dir = Path("experiments/") / dataset / scenario / "kitsune" / "kitsune_features"
+
     number_of_rows = sum(1 for _ in open(csv_sim_path))
-    # number_of_rows = 16349076
+    print(f"Total number of rows in {csv_sim_path}: {number_of_rows}")
     total_train_rows = int(number_of_rows * 0.7)  # 70% of the data for training
 
     FM_grace = int(total_train_rows * 0.1)  # Data used for feature mapping
@@ -50,12 +52,12 @@ def main(
 
     # Build Kitsune
     K = Kitsune(
-        dataset,
-        scenario,
-        packet_limit,
-        maxAE,
-        FM_grace,
-        AD_grace
+        pcap_path=pcap_path,
+        csv_path=csv_sim_path,
+        limit=packet_limit,
+        max_autoencoder_size=maxAE,
+        FM_grace_period=FM_grace,
+        AD_grace_period=AD_grace
     )
 
     print(f"Replaying training data (FM_grace={FM_grace}, AD_grace={AD_grace})...")
@@ -89,9 +91,11 @@ def main(
     # Compute metrics
     test_scores = np.array(test_scores)
     y_pred = (test_scores > dynamic_threshold).astype(int)  # 1 => anomaly
+
+    y_test = np.array(y_test)
     y_true = (y_test != 0).astype(int)              # assuming phase 0 = benign, non-zero = anomaly
 
-    cm_binary = confusion_matrix(y_true, y_pred)
+    cm_binary = confusion_matrix(y_true, y_pred, labels=[0, 1])
     metrics = compute_metrics(y_true, y_pred, cm_binary, classes=["benign", "anomaly"], layout="actual_pred")
     metrics["threshold"] = dynamic_threshold
     misclassified = misclassified_samples(y_true, y_pred, y_test, num_phases=5)  # assuming phases 0-4
@@ -115,16 +119,13 @@ if __name__ == "__main__":
 
     for (dataset, scenario) in options:
         print(f"\n=== Running KitNET on dataset {dataset}, scenario {scenario} ===")
-        
-        out_dir = Path("experiments/") / dataset / scenario / "kitsune" / "kitsune_features"
-
+    
         classes = [0, 1, 2, 3, 4]
         true_classes = ['Benign', 'Phase1', 'Phase2', 'Phase3', 'Phase4']
      
         main(
             dataset=dataset,
             scenario=scenario,
-            out_dir=out_dir,
             classes=classes,
             true_classes=true_classes,
         )

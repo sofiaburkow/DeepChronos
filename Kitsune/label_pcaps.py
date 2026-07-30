@@ -3,6 +3,7 @@ import pandas as pd
 import argparse
 from pathlib import Path
 import re
+import os
 
 from src.flow_processing.FlowMatcher import FlowMatcher
 
@@ -91,6 +92,12 @@ def prepare_netflows(
         out_path: Path
     ):
 
+    if os.path.exists(out_path):
+        print(f"[!] Output file {out_path} already exists. Skipping netflow preparation.")
+        return pd.read_csv(out_path)
+    
+    print(f"[+] Preparing netflows from {netflows_dir}...")
+
     base_cols = ["src_ip", "dst_ip", "sport", "dport"]
 
     netflow_files = [
@@ -135,14 +142,50 @@ def prepare_netflows(
 
     df_all.to_csv(out_path, index=False) 
 
+    print(f"[+] Netflows saved to: {out_path}")
+
     return df_all
+
+
+def trim_csv_to_simulation_period(
+        csv_path: Path,
+        out_path: Path,
+        sim_start: float,
+        sim_end: float,
+    ):
+
+    if os.path.exists(out_path):
+        print(f"[!] Output file {out_path} already exists. Skipping trimming.")
+        return
+    
+    print(f"[+] Trimming CSV {csv_path} to simulation period: {sim_start} - {sim_end}")
+
+    df = pd.read_csv(csv_path)
+
+    df["time_dt"] = pd.to_datetime(df["frame.time_epoch"], unit="s")
+
+    df_sim = df[(df["time_dt"] >= sim_start) & (df["time_dt"] <= sim_end)]
+
+    df_sim.to_csv(out_path, index=False)
+
+    print(f"[+] Original CSV: {csv_path} ({len(df)} rows)")
+    print(f"[+] Trimmed CSV saved to: {out_path}")
+    print(f"[+] Total flows in simulation period: {len(df_sim)}")
+
+    print("Done trimming CSV to simulation period.")
 
 
 def label_pcaps(
         tshark_path: Path, 
         netflows_path: Path,
-        out_path: Path
+        out_path: Path,
     ):
+
+    if os.path.exists(out_path):
+        print(f"[!] Output file {out_path} already exists. Skipping labeling.")
+        return
+
+    print(f"[+] Labeling packets in {tshark_path} using netflows from {netflows_path}")
 
     matcher = FlowMatcher(netflows_path)
 
@@ -160,19 +203,9 @@ def label_pcaps(
 
         labels = []
         hashes = []
+        phases = []
 
         for _, pkt in packets.iterrows():
-
-            if matched + unknown == 0:
-                print(pkt[[
-                    "ip.src",
-                    "ip.dst",
-                    "tcp.srcport",
-                    "tcp.dstport",
-                    "udp.srcport",
-                    "udp.dstport",
-                    "frame.time_epoch"
-                ]])
 
             try:
 
@@ -186,8 +219,9 @@ def label_pcaps(
                     sport = int(pkt["udp.srcport"])
                     dport = int(pkt["udp.dstport"])
 
-                else:
+                else: # e.g., ICMP, ARP, etc. — no ports to match
                     labels.append("benign")
+                    phases.append(0)
                     hashes.append(None)
                     unknown += 1
                     continue
@@ -201,31 +235,40 @@ def label_pcaps(
                 )
 
                 if match is None:
-
                     labels.append("benign")
+                    phases.append(0)
                     hashes.append(None)
                     unknown += 1
 
                 else:
-
-                    labels.append(match["label"])
+                    label = match["label"]
+                    labels.append(label)
+                    phase = matcher.from_label_to_attack_phase(label)
+                    phases.append(phase)
                     hashes.append(match["flow_hash"])
                     matched += 1
 
             except Exception:
-
                 labels.append("benign")
+                phases.append(0)
                 hashes.append(None)
                 unknown += 1
+        
+        results = packets.copy()
 
-        results = pd.DataFrame(
-            {
-                "frame.number": packets["frame.number"],
-                "frame.time_epoch": packets["frame.time_epoch"],
-                "label": labels,
-                "flow_hash": hashes,
-            }
-        )   
+        results["label"] = labels
+        results["phase"] = phases
+        results["flow_hash"] = hashes
+                
+        # results = pd.DataFrame(
+        #     {
+        #         "frame.number": packets["frame.number"],
+        #         "frame.time_epoch": packets["frame.time_epoch"],
+        #         "label": labels,
+        #         "phase": phases,
+        #         "flow_hash": hashes,
+        #     }
+        # )   
 
         results.to_csv(
             out_path,
@@ -247,6 +290,40 @@ def label_pcaps(
     print(f"Rate    : {matched/(matched+unknown):.2%}")
 
 
+def add_attack_phase_column(df: pd.DataFrame, netflows_path: Path) -> pd.DataFrame:
+
+    matcher = FlowMatcher(netflows_path)
+
+    df["phase"] = df["label"].apply(lambda label: matcher.from_label_to_attack_phase(label))
+
+    return df
+
+
+def analyze_labels(labeled_path: Path, netflows_bool: bool = False):
+    # Analyze the labeled packets CSV and print statistics
+    df = pd.read_csv(labeled_path)
+
+    if netflows_bool:
+        # Add attack phase column for netflows
+        df = add_attack_phase_column(df, labeled_path)
+
+    # Print total packets
+    total = len(df)
+    print(f"Total packets: {total:,}")
+
+    # Print label counts
+    label_counts = df["label"].value_counts()
+    print("Label counts:")
+    for label, count in label_counts.items():
+        print(f"  {label}: {count:,}")
+
+    # Print phase counts
+    phase = df["phase"].value_counts()
+    print("Attack phase counts:")
+    for phase, count in phase.items():
+        print(f"  Phase {phase}: {count:,}")
+
+
 if __name__ == "__main__":
     # uv run python -m Kitsune.label_pcaps 
 
@@ -259,13 +336,30 @@ if __name__ == "__main__":
     out_dir = Path(f"data/kitsune/{args.dataset}/{args.scenario}/kitsune_features")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.scenario == "santos":
+        sim_start = pd.Timestamp("2022-01-14 00:00")
+        sim_end   = pd.Timestamp("2022-01-18 00:00")
+
     prepare_netflows(
         netflows_dir=netflows_dir,
         out_path=out_dir/"all_netflows.csv"
     )
 
-    label_pcaps(
-        tshark_path=out_dir / "tshark.csv",
-        netflows_path=out_dir / "all_netflows.csv",
-        out_path=out_dir / "tshark_labeled.csv"
+    trim_csv_to_simulation_period(
+        csv_path=out_dir / "tshark.csv",
+        out_path=out_dir / "tshark_sim.csv",
+        sim_start=sim_start,
+        sim_end=sim_end
     )
+
+    label_pcaps(
+        tshark_path=out_dir / "tshark_sim.csv",
+        netflows_path=out_dir / "all_netflows.csv",
+        out_path=out_dir / "tshark_labeled_sim.csv",
+    )
+
+    print("\n[+] Analyzing netflows...")
+    analyze_labels(labeled_path=out_dir / "all_netflows.csv", netflows_bool=True)
+
+    print("\n[+] Analyzing labeled packets...")
+    analyze_labels(labeled_path=out_dir / "tshark_labeled_sim.csv")

@@ -108,3 +108,29 @@ class FlowMatcher:
                 }
 
         return None
+    
+    
+    def from_label_to_attack_phase(self, label):
+        exfil_labels = ['data exfiltration']
+        recon_labels = ['dns_brute_force_start', 'host_discover_local', 'host_discover_dmz', 'service_scan', 'wpscan', 'dirb_scan']
+        cracking_labels = ['online_cracking']
+
+        # Exploit labels: exact matches and prefix matches
+        exact_exploit_labels = ['upload_rce_shell', 'clear']
+        exploit_prefixes = (
+            "check",
+            "list",
+            "read",
+            "dump",
+        )
+
+        if label in exfil_labels:
+            return 1
+        elif label in recon_labels:
+            return 2
+        elif label in exact_exploit_labels or label.startswith(exploit_prefixes):
+            return 3
+        elif label in cracking_labels:
+            return 4
+        else: # benign or unknown
+            return 0
