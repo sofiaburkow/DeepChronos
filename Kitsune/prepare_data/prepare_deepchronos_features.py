@@ -109,7 +109,7 @@ def process_data(
 
 
 if __name__ == "__main__":
-    # Command: uv run python -m Kitsune.prepare_deepchronos_features --dataset darpa2000 --scenario s1_inside
+    # Command: uv run python -m Kitsune.prepare_data.prepare_deepchronos_features --dataset darpa2000 --scenario s1_inside
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, default="aitv2")
