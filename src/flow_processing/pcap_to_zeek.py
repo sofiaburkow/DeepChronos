@@ -59,6 +59,7 @@ def process_darpa(raw_dir, zeek_dir):
 def process_ait(raw_dir, zeek_dir):
     pcaps = list(raw_dir.glob("log_*.pcap"))
     for pcap in pcaps:
+        print(f"pcap: {pcap.name}, pcap.stem: {pcap.stem}")
         run_zeek(
             pcap_path=pcap,
             output_dir=zeek_dir,

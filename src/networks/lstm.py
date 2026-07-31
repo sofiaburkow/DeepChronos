@@ -74,11 +74,16 @@ class EnsembleLSTMClassifier(nn.Module):
 
     def forward(self, x):
         # x: [batch, seq_len, input_dim]
+        print(f"\n\nEnsembleLSTMClassifier")
+        print(f"Forward called with input shape: {x.shape}")
         features = []
         for lstm in self.lstms:
             _, (h_n, _) = lstm(x)
             features.append(h_n[-1])  # (batch, hidden_dim)
+        print(f"features has length {len(features)} and contains: {features}")
         # concatenate outputs from each sub-LSTM
         concat = torch.cat(features, dim=1)  # (batch, hidden_dim * n_networks)
+        print(f"Concatenated features shape: {concat.shape}")
         logits = self.classifier_head(concat)  # (batch, output_dim)
+        print(f"Logits shape: {logits.shape}")
         return self.softmax(logits) if self.with_softmax else logits

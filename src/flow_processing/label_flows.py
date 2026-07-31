@@ -173,7 +173,7 @@ def label_ait_flows(
         .set_index("end_hash")["label"]
     )
     
-    sensor_hosts = ["cloud_share", "inet_firewall", "internal_share", "intranet_server", "mail", "vpn", "webserver", "attacker0"]
+    sensor_hosts = ["cloud_share", "inet-firewall", "internal_share", "intranet_server", "mail", "vpn", "webserver", "attacker_0"]
     dfs = []
     for sensor_host in sensor_hosts:
         print(f"\n=== Processing sensor host: {sensor_host} ===")

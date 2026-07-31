@@ -40,6 +40,8 @@ def process_data(
 
     df = pd.read_csv(data_path)
     df = sort_by_time(df)
+    print(f"[+] Loaded {len(df)} rows from {data_path}")
+    print(f"[+] Columns in dataset: {list(df.columns)}")
     df["orig_index"] = df.index
 
     y_phases = df["phase"]
