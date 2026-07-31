@@ -259,16 +259,6 @@ def label_pcaps(
         results["label"] = labels
         results["phase"] = phases
         results["flow_hash"] = hashes
-                
-        # results = pd.DataFrame(
-        #     {
-        #         "frame.number": packets["frame.number"],
-        #         "frame.time_epoch": packets["frame.time_epoch"],
-        #         "label": labels,
-        #         "phase": phases,
-        #         "flow_hash": hashes,
-        #     }
-        # )   
 
         results.to_csv(
             out_path,
@@ -299,7 +289,10 @@ def add_attack_phase_column(df: pd.DataFrame, netflows_path: Path) -> pd.DataFra
     return df
 
 
-def analyze_labels(labeled_path: Path, netflows_bool: bool = False):
+def analyze_labels(
+        labeled_path: Path, 
+        netflows_bool: bool = False
+    ):
     # Analyze the labeled packets CSV and print statistics
     df = pd.read_csv(labeled_path)
 
@@ -323,6 +316,17 @@ def analyze_labels(labeled_path: Path, netflows_bool: bool = False):
     for phase, count in phase.items():
         print(f"  Phase {phase}: {count:,}")
 
+    # Sanity check times
+    if not netflows_bool:
+        min_time = df["frame.time_epoch"].min()
+        max_time = df["frame.time_epoch"].max()
+
+        min_time_dt = pd.to_datetime(min_time, unit="s")
+        max_time_dt = pd.to_datetime(max_time, unit="s")
+
+        print(f"Time range: {min_time_dt} to {max_time_dt}")
+    
+
 
 if __name__ == "__main__":
     # uv run python -m Kitsune.label_pcaps 
@@ -337,8 +341,19 @@ if __name__ == "__main__":
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.scenario == "santos":
-        sim_start = pd.Timestamp("2022-01-14 00:00")
-        sim_end   = pd.Timestamp("2022-01-18 00:00")
+        # sim_start = pd.Timestamp("2022-01-14 00:00")
+        # sim_end   = pd.Timestamp("2022-01-18 00:00")
+
+        # sim_start = pd.Timestamp("2022-01-17 11:15")
+        # sim_start = pd.Timestamp("2022-01-17 06:00")
+        sim_start = pd.Timestamp("2022-01-17 11:00")
+        sim_end = pd.Timestamp("2022-01-17 12:00")
+
+    tshark_sim_file_name = "tshark_sim.csv"
+    tshark_sim_labeled_file_name = "tshark_labeled_sim.csv"
+
+    # tshark_sim_file_name = "tshark_sim_alt.csv"
+    # tshark_sim_labeled_file_name = "tshark_labeled_sim_alt.csv"
 
     prepare_netflows(
         netflows_dir=netflows_dir,
@@ -347,19 +362,19 @@ if __name__ == "__main__":
 
     trim_csv_to_simulation_period(
         csv_path=out_dir / "tshark.csv",
-        out_path=out_dir / "tshark_sim.csv",
+        out_path=out_dir / tshark_sim_file_name,
         sim_start=sim_start,
         sim_end=sim_end
     )
 
     label_pcaps(
-        tshark_path=out_dir / "tshark_sim.csv",
+        tshark_path=out_dir / tshark_sim_file_name,
         netflows_path=out_dir / "all_netflows.csv",
-        out_path=out_dir / "tshark_labeled_sim.csv",
+        out_path=out_dir / tshark_sim_labeled_file_name,
     )
 
-    print("\n[+] Analyzing netflows...")
-    analyze_labels(labeled_path=out_dir / "all_netflows.csv", netflows_bool=True)
+    # print("\n[+] Analyzing netflows...")
+    # analyze_labels(labeled_path=out_dir / "all_netflows.csv", netflows_bool=True)
 
     print("\n[+] Analyzing labeled packets...")
-    analyze_labels(labeled_path=out_dir / "tshark_labeled_sim.csv")
+    analyze_labels(labeled_path=out_dir / tshark_sim_labeled_file_name)

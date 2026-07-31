@@ -37,14 +37,16 @@ class Kitsune:
         #init Kitnet
         self.AnomDetector = KitNET(self.FE.get_num_features(),max_autoencoder_size,FM_grace_period,AD_grace_period,learning_rate,hidden_ratio)
 
+
     def proc_next_packet(self,train=True):
         # create feature vector
-        x, label = self.FE.get_next_vector()
-        if train and label == 1: # if not benign label during training
-            print(f"Packet {self.FE.curPacketIndx}: {label}")
+        x, phase = self.FE.get_next_vector()
+        phase = int(phase)  # Ensure phase is an integer
+        if train and phase != 0: # if not benign phase during training
+            # print(f"Packet {self.FE.curPacketIndx}: {phase}")
             return -2, None
         if len(x) == 0:
             return -1, None #Error or no packets left
 
         # process KitNET
-        return self.AnomDetector.process(x), label  # will train during the grace periods, then execute on all the rest.
+        return self.AnomDetector.process(x), phase  # will train during the grace periods, then execute on all the rest.

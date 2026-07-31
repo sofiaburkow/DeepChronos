@@ -39,7 +39,7 @@ def main(
     # KitNET params:
     maxAE = 10 #maximum size for any autoencoder in the ensemble layer
     pcap_path = f"data/raw/{dataset}/{scenario}_merged_pcaps/merged_sorted.pcap"
-    csv_sim_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/tshark_labeled_sim.csv"
+    csv_sim_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/tshark_labeled_sim_alt.csv"
     out_dir = Path("experiments/") / dataset / scenario / "kitsune" / "kitsune_features"
 
     number_of_rows = sum(1 for _ in open(csv_sim_path))
@@ -111,7 +111,7 @@ def main(
 
 
 if __name__ == "__main__":
-    # Command: uv run python -m Kitsune.kitsune_exp    
+    # Command: uv run python -m Kitsune.kitsune_features_experiment    
 
     options = {
         ("aitv2", "santos"),

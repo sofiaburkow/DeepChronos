@@ -1,5 +1,4 @@
 import os
-import subprocess
 import sys
 import csv
 
@@ -12,13 +11,11 @@ from .netStat import netStat
 class KitsuneFeatures:
 
     def __init__(
-            self, 
-            pcap_path, 
+            self,
             csv_path,  
             limit=np.inf
         ):
 
-        self.pcap_path = pcap_path
         self.csv_path = csv_path
 
         self.limit = limit
@@ -57,57 +54,34 @@ class KitsuneFeatures:
 
 
     def __prep__(self):
-        # Parse pcap to csv if csv does not exist
-        print(f"Parsing pcap to csv...")
-        if os.path.isfile(self.csv_path):
+        if not os.path.isfile(self.csv_path):
             self.parse_type = "csv"
             print(f"CSV file already exists. Ready for processing.")
-        elif os.path.isfile(self.pcap_path):
-            self.parse_type = "pcap"
-            self._tshark = self._get_tshark_path()
-            if os.path.isfile(self._tshark):
-                self.pcap2csv_with_tshark()  # creates local csv file
-            print(f"PCAP file parsed to CSV. Ready for processing.")
         else:
             self.parse_type = None
-            print("Files: " + self.pcap_path + " and " + self.csv_path + " do not exist. Please check the paths.")
+            print("File: " + self.csv_path + " does not exist.")
             raise Exception()
 
         num_lines = sum(1 for _ in open(self.csv_path))
         print(f"Total lines in CSV: {num_lines}")
 
         ### open readers ##
-        if self.parse_type == "csv":
-            maxInt = sys.maxsize
-            decrement = True
-            while decrement:
-                # decrease the maxInt value by factor 10
-                # as long as the OverflowError occurs.
-                decrement = False
-                try:
-                    csv.field_size_limit(maxInt)
-                except OverflowError:
-                    maxInt = int(maxInt / 10)
-                    decrement = True
+        maxInt = sys.maxsize
+        decrement = True
+        while decrement:
+            # decrease the maxInt value by factor 10
+            # as long as the OverflowError occurs.
+            decrement = False
+            try:
+                csv.field_size_limit(maxInt)
+            except OverflowError:
+                maxInt = int(maxInt / 10)
+                decrement = True
 
-            self.limit = min(self.limit, num_lines-1)
-            self.csvinf = open(self.csv_path, 'rt', encoding="utf8")
-            self.csvin = csv.reader(self.csvinf, delimiter=',')
-            row = self.csvin.__next__() #move iterator past header
-
-    def pcap2csv_with_tshark(self):
-        print('Parsing with tshark...')
-        fields = "-e frame.number -e frame.time_epoch -e frame.len -e eth.src -e eth.dst -e ip.src -e ip.dst -e tcp.srcport -e tcp.dstport -e udp.srcport -e udp.dstport -e icmp.type -e icmp.code -e arp.opcode -e arp.src.hw_mac -e arp.src.proto_ipv4 -e arp.dst.hw_mac -e arp.dst.proto_ipv4 -e ipv6.src -e ipv6.dst"
-        cmd = (
-            f'"{self._tshark}" -r {self.pcap_path} '
-            f'-T fields {fields} '
-            f'-E header=y '
-            f'-E separator=, '
-            f'-E occurrence=f '
-            f'> {self.csv_path}'
-        )
-        subprocess.call(cmd,shell=True)
-        print("tshark parsing complete. File saved as: "+self.csv_path)
+        self.limit = min(self.limit, num_lines-1)
+        self.csvinf = open(self.csv_path, 'rt', encoding="utf8")
+        self.csvin = csv.reader(self.csvinf, delimiter=',')
+        row = self.csvin.__next__() #move iterator past header
 
 
     def __sanity_check__(self):
@@ -206,10 +180,8 @@ if __name__ == "__main__":
 
     dataset = "aitv2"
     scenario = "santos"
-    pcap_path = f"data/raw/{dataset}/{scenario}_merged_pcaps/merged_sorted.pcap"
     csv_path = f"data/kitsune/{dataset}/{scenario}/kitsune_features/tshark_labeled_sim_test.csv"
 
     KitsuneFeatures(
-        pcap_path=pcap_path, 
         csv_path=csv_path, 
     )
