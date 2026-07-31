@@ -341,13 +341,11 @@ if __name__ == "__main__":
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.scenario == "santos":
-        # sim_start = pd.Timestamp("2022-01-14 00:00")
-        # sim_end   = pd.Timestamp("2022-01-18 00:00")
+        sim_start = pd.Timestamp("2022-01-14 00:00")
+        sim_end   = pd.Timestamp("2022-01-18 00:00")
 
-        # sim_start = pd.Timestamp("2022-01-17 11:15")
-        # sim_start = pd.Timestamp("2022-01-17 06:00")
-        sim_start = pd.Timestamp("2022-01-17 11:00")
-        sim_end = pd.Timestamp("2022-01-17 12:00")
+        # sim_start = pd.Timestamp("2022-01-17 11:00")
+        # sim_end = pd.Timestamp("2022-01-17 12:00")
 
     tshark_sim_file_name = "tshark_sim.csv"
     tshark_sim_labeled_file_name = "tshark_labeled_sim.csv"

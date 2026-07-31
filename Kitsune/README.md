@@ -69,13 +69,15 @@ The next step is to extract packet-level features from the PCAP files using tsha
 uv run -m Kitsune.prepare_data.parse_pcaps
 ```
 
-2. **Label Packets**: Use the `label_pcaps.py` script to label the packets in the CSV file based on the flow-level labels. This will produce a labeled CSV file with packet-level features and their corresponding labels. Additionally, it trims the dataset to only include packets from the simulation period.
+2. **Label Packets**: Use the `label_pcaps.py` script to label the packets in the CSV file based on the flow-level labels. This will produce a labeled CSV file with packet-level features and their corresponding labels. 
 
 Run the following command to label the packets:
 
 ```bash
 uv run -m Kitsune.prepare_data.label_pcaps
 ```
+
+Additionally, it trims the dataset to only include packets from the simulation period. You can change the `simulation_start` and `simulation_end` variables in the `label_pcaps.py` script to adjust the simulation period.
 
 ## Run Kitsune
 
