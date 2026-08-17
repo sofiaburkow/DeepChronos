@@ -42,10 +42,6 @@ AIT-LDS V2 consists of eight synthetic enterprise network scenarios collected by
 
 Although all scenarios contain the same attack, they differ in scan intensity, timing, event frequency, and network behavior.
 
-### Scenarios Used
-
-TODO
-
 ### Original Attack Phases
 
 The original AIT attack contains six phases:

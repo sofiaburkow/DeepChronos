@@ -1,39 +1,19 @@
-# DeepChronos  
+# DeepChronos: Temporal Neuro-Symbolic Reasoning for Multi-Step Attack Detection
 
-Enhancing Data-Driven NIDSs in a Neuro-Symbolic Fashion
+DeepChronos is a neuro-symbolic Network Intrusion Detection System (NIDS) for detecting multi-step attacks (MSAs) from network-flow data.
 
-DeepChronos integrates symbolic reasoning into data-driven Network Intrusion Detection Systems (NIDSs) to improve multi-step attack detection.
+DeepChronos combines a neural flow classifier with probabilistic symbolic reasoning to incorporate knowledge about attack progression directly into the detection process. In particular, it reasons over:
 
-The project combines:
+- Neural evidence from network-flow behavior
+- Temporal prerequisites between attack phases
+- Phase-specific attack knowledge
 
-- LSTM-based flow classification
-- Structured attack progression knowledge
-- DeepProbLog neuro-symbolic reasoning
-
-The goal is to enhance detection consistency and interpretability for multi-phase cyber attacks.
-
-
-## Overview
-
-Traditional NIDS models operate purely at the flow level and may fail to capture structured attack progression.
-
-DeepChronos augments neural classifiers with symbolic constraints encoding multi-step attack logic, enabling:
-
-- Phase-aware reasoning
-- Structured attack detection
-- Improved consistency across attack stages
-
-
-## Repository Structure
-
-See:
-
-→ `docs/project_structure.md`
+This allows DeepChronos to detect attack phases while considering the evolving context of an ongoing multi-step attack, rather than treating individual flows independently.
 
 
 ## Installation
 
-### Requirements
+### Prerequisites
 
 - Python 3.10
 - `uv` (Python project manager)
@@ -45,7 +25,7 @@ Install `uv`:
 pip install uv
 ```
 
-Install SWI-Prolog (Ubuntu):
+Install SWI-Prolog (on Ubuntu):
 
 ```bash
 sudo apt update
@@ -58,12 +38,11 @@ Ensure `uv` can find `swipl` in your PATH:
 uv run which swipl
 ```
 
-
 ### Setup
 
 ```bash
 # Clone the repository
-git clone git@github.com:sofiaburkow/DeepChronos.git
+git clone <ANONYMOUS_REPOSITORY_URL> 
 cd DeepChronos
 
 # Initialize the project environment (uv automatically creates a .venv)
@@ -76,29 +55,33 @@ uv python pin 3.10
 uv sync
 ```
 
+## Datasets
 
-## Data Preprocessing
+DeepChronos is evaluated on two publicly available multi-step attack datasets:
 
-The project uses the DARPA 2000 dataset.
+- **DARPA 2000**
+- **AIT Log Data Set V2 (AIT-LDS V2)**
 
-Full preprocessing instructions (PCAP → Zeek → labeled flows):
+The datasets contain network traffic captures and attack-phase annotations.
 
-→ docs/preprocessing.md
+See:
 
-Dataset description:
+→ data/datasets.md
 
-→ docs/datasets.md
+for dataset information.
 
+### Data Preprocessing
+
+The preprocessing pipeline transforms raw PCAP traffic into the flow-level representation used by DeepChronos.
+
+Full preprocessing instructions are provided in:
+→ data/raw/<dataset_name>/README.md
 
 ## Running Experiments
 
-Reproducibility instructions:
+Instructions for running experiments are provided in:
 
-→ docs/experiments.md
+→ src/deepproblog/README.md
 
-Experiments are organized under:
-
-```bash
-experiments/darpa2000/s1_inside/
-```
+Experimental results are stored in the `experiments/` directory.
 
