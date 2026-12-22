@@ -5,15 +5,12 @@ Scenarios:
 - s1_inside: inside network traffic
 - s1_dmz: DMZ network traffic
 
-Raw data: the full tcpdump plus one tcpdump per attack phase. The repository ships them
-as data/raw/darpa2000/<scenario>.tar.gz (the inputs of the original pipeline); otherwise
-they are downloaded from the MIT Lincoln Laboratory archive.
+Raw data: the full tcpdump plus one tcpdump per attack phase, downloaded from the MIT Lincoln
+Laboratory archive. They are the same files as the inputs of the original pipeline.
 """
 
-import os
 import shutil
 import subprocess
-import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -24,10 +21,6 @@ from src.datasets.preprocess.label_flows import label_darpa_flows
 from src.datasets.preprocess.pcap_to_zeek import process_darpa
 from src.datasets.preprocess.zeek_conn_to_csv import zeek_to_csv_darpa
 from src.utils.locks import replace_atomically
-from src.utils.variables import PATH_REPO
-
-
-BUNDLED_RAW_DIR = PATH_REPO / "data" / "raw" / "darpa2000"
 
 
 class DARPADataset(AttackDataset):
@@ -73,16 +66,6 @@ class DARPADataset(AttackDataset):
 
     def _download_dataset(self):
         self.raw_path.mkdir(parents=True, exist_ok=True)
-        bundled = BUNDLED_RAW_DIR / f"{self.scenario}.tar.gz"
-        if bundled.exists():
-            logger.info(f"[darpa] Extracting bundled raw data {bundled}")
-            # Into a temporary folder, then each dump moved in whole: a dump is never partial
-            with tempfile.TemporaryDirectory(dir=self.raw_path) as tmp:
-                subprocess.run(["tar", "-xzf", str(bundled), "-C", tmp, "--strip-components=1"], check=True)
-                for file in Path(tmp).iterdir():
-                    replace_atomically(self.raw_path / file.name, lambda dst, src=file: os.replace(src, dst))
-            return
-
         archive = self.raw_path / "LLS_DDOS_1.0.tar.gz"
         if not archive.exists():
             url = self.download_urls[self.scenario]

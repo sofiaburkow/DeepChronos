@@ -2,7 +2,7 @@
 
 `AITDataset` (AIT-LDS V2) and `DARPADataset` (DARPA 2000 LLDOS 1.0) build every processing
 stage on demand, from the most to the least processed one that is missing, and give the
-same windows as the original pipeline of the `main` branch
+same windows as the original pipeline (tag `paper-original`)
 (`src/flow_processing` + `notebooks/data_processing/ait.ipynb` + `src/feature_engineering`),
 on any machine.
 
@@ -29,8 +29,7 @@ for x, y in WindowBatcher(train, batch_size=64, device="cuda", sampling="weighte
 
 `<data_root>` is `data/` in the repository, or `$DEEPCHRONOS_DATA_DIR`.
 
-- **Raw data.** DARPA is extracted from `data/raw/darpa2000/<scenario>.tar.gz` (tracked in
-  git), falling back to the MIT LL download. AIT is downloaded from Zenodo, unless
+- **Raw data.** DARPA is downloaded from the MIT Lincoln Laboratory archive. AIT is downloaded from Zenodo, unless
   `raw/` already holds `<scenario>.zip`, `<scenario>_netflows.zip` or the extracted
   `<scenario>/` folder (symlinks work). Nothing is deleted unless `cleanup=True`.
 - **AIT pcaps.** One pcap per sensor host: its captures under `gather/<host>/`, concatenated
@@ -85,7 +84,7 @@ VPN). It decides which copy of a flow the duplicate removal keeps, the 60 s beha
 features of equal-time flows (they count the flows processed before them), and the order of
 equal-time flows in the windows.
 
-This branch sorts with a stable sort. Ties follow `reference/ait_santos_tie_order.csv.gz`,
+This code sorts with a stable sort. Ties follow `reference/ait_santos_tie_order.csv.gz`,
 which stores, for every flow whose order matters, its position in each of the three outputs of
 the original pipeline, keyed by the content of the flow (`preprocess/legacy_order.py`). It was
 built from a run of the original pipeline on x86-64 (`tools/legacy_order/`). Scenarios without
@@ -94,7 +93,8 @@ the original code gives. DARPA has no equal start times.
 
 ## Equivalence tests
 
-`uv run pytest -m golden` (needs the original `experiments/` and `reports/` folders):
+`uv run pytest -m golden` (needs the original `experiments/` folder, in the tag `paper-original`; the tests
+that miss it are skipped):
 
 - `tests/test_reference_pipeline.py`: windows, labels, split and logic features equal the
   output of the original windowing code on the same flows;

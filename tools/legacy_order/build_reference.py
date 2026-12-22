@@ -3,7 +3,7 @@ Build (and verify) the tie-order reference of an AIT scenario from a run of the 
 pipeline (run_original_pipeline.py). See README.md.
 
     uv run python -m tools.legacy_order.build_reference --scenario santos \
-        --flows <dir of <host>_flows.csv, this branch's host names> \
+        --flows <dir of <host>_flows.csv, host names of src/datasets> \
         --netflows <dir of the tstat CSVs> --original <work dir of run_original_pipeline.py>
 
 Writes src/datasets/reference/ait_<scenario>_tie_order.csv.gz after checking that the steps of
@@ -21,7 +21,7 @@ from src.datasets.ait import AITDataset
 from src.datasets.preprocess.label_flows import label_ait_flows
 from src.datasets.preprocess.legacy_order import STAGES, build_reference, reference_path, row_keys, sort_flows
 
-# Host names of the main branch -> this branch
+# Host names of the original code -> src/datasets
 MAIN_HOST_NAMES = {"inet_firewall": "inet-firewall", "attacker0": "attacker_0"}
 DEDUPE = ["flow_hash", "sensor_host"]
 

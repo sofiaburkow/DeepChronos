@@ -18,7 +18,8 @@ from deeplog.systems.deepproblog import Solver, compile_to_module
 
 from src.datasets import get_dataset_class
 from src.models import DEEPCHRONOS_MODELS, import_model
-from src.models.deepchronos import LOGICS, build_deepchronos, query_loss
+from src.models.deepchronos import LOGICS, RULES, DeepChronos, build_deepchronos, query_loss
+from src.models.deepchronos.formulas import Flow, compile_formulas
 from src.utils.variables import PATH_REPO
 
 
@@ -87,10 +88,47 @@ def test_circuit_gives_the_answers_of_the_original_program(dataset, logic):
     assert (actual > 0.5).any(dim=0).all()
 
 
+@pytest.mark.parametrize("logic", LOGICS)
+@pytest.mark.parametrize("dataset", ["ait", "darpa"])
+def test_python_rules_give_the_answers_of_the_program(dataset, logic):
+    """rules.py and the .pl program: same attributes, probabilities and gradients, for certain and uncertain inputs."""
+    names, num_classes = attribute_names(dataset), get_dataset_class(dataset).num_attack_phases + 1
+    program, python = (build_deepchronos(dataset, logic, input_dim=3, num_classes=num_classes, attribute_names=names,
+                                         rules=rules).double() for rules in RULES)
+    assert torch.equal(program.columns, python.columns)
+
+    generator = torch.Generator().manual_seed(0)
+    used = program.columns.tolist()
+    certain = torch.zeros(2 ** len(used), len(names), dtype=torch.float64)  # every combination of the used attributes
+    certain[:, used] = torch.tensor(list(product((0.0, 1.0), repeat=len(used))), dtype=torch.float64)
+    for attributes in (certain, torch.rand(2000, len(names), dtype=torch.float64, generator=generator)):
+        p = torch.rand(len(attributes), dtype=torch.float64, generator=generator)
+        weights = torch.rand(len(attributes), num_classes, dtype=torch.float64, generator=generator)
+        results = []
+        for model in (program, python):
+            event = torch.stack([1 - p, p], dim=1).requires_grad_()
+            a = attributes.clone().requires_grad_()
+            answers = model.classify(event, a)
+            (answers * weights).sum().backward()
+            results.append((answers.detach(), event.grad, a.grad))
+        for ours, reference in zip(results[1], results[0]):
+            torch.testing.assert_close(ours, reference, rtol=0, atol=1e-12)
+
+
+def test_mistakes_in_python_rules_are_reported():
+    flow = Flow()
+    with pytest.raises(TypeError, match="&"):
+        flow.tcp and flow.home_orig
+    circuit, used = compile_formulas([~flow.htttp_port, flow.htttp_port])
+    with pytest.raises(ValueError, match="htttp_port"):
+        DeepChronos(circuit, used, input_dim=3, attribute_names=attribute_names("ait"))
+
+
+@pytest.mark.parametrize("rules", RULES)
 @pytest.mark.parametrize("model_name", DEEPCHRONOS_MODELS)
-def test_registry_builds_every_model_and_saves_only_the_lstm(model_name):
+def test_registry_builds_every_model_and_saves_only_the_lstm(model_name, rules):
     names = attribute_names("darpa")
-    model = import_model(model_name, input_dim=7, num_classes=6, dataset="darpa", attribute_names=names)
+    model = import_model(model_name, input_dim=7, num_classes=6, dataset="darpa", attribute_names=names, rules=rules)
     assert all(k.startswith("network.") for k in model.state_dict())
     assert ("tcp" in [names[c] for c in model.columns]) == ("temp_context" in model_name)
     probabilities = model(torch.rand(4, 5, 7), torch.zeros(4, len(names)))

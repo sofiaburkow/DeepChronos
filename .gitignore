@@ -5,37 +5,16 @@ build/
 dist/
 wheels/
 *.egg-info
-
-# Virtual environments
 .venv
+.conda
+.pytest_cache
 
-# Data
-data/raw/darpa2000/full/
-data/raw/darpa2000/s1_inside/
-data/raw/darpa2000/s1_dmz/
-data/raw/darpa2000/s2_inside/
-data/raw/darpa2000/s2_dmz/
+# Datasets (downloaded and processed on first use) and outputs of the runs
+/data/
+/datas*/
+/ait_zips/
+/experiments/
+/logs/
 
-data/raw/aitv2/
-
-data/interim/
-data/processed/
-data/kitsune/
-
-# Experiments
-experiments/*/*/deepproblog/*/cache/
-experiments/*/*/deepproblog/*/debug_queries/
-
-# Andrea's files
-datas
-datas2
-datas3
-ait_zips
 .vscode
-data
-experiments
-
 .DS_Store
-
-# Run logs
-logs/

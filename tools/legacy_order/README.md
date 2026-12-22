@@ -10,12 +10,12 @@ reads the reference.
 
 ## 1. Inputs
 
-From a build of the scenario with this branch (`AITDataset(scenario=...)`), Zeek >= 7.1:
+From a build of the scenario (`AITDataset(scenario=...)`), Zeek >= 7.1:
 
 - `interim/flows/<host>_flows.csv` and `raw/netflows/` (the three tstat CSVs);
-- a checkout of the `main` branch: `git worktree add ../deepchronos-main main`.
+- a checkout of the original code: `git worktree add ../deepchronos-original paper-original`.
 
-Make a work directory with `flows/` (the flow CSVs, with the host names of `main`:
+Make a work directory with `flows/` (the flow CSVs, with the host names of the original code:
 `inet-firewall` -> `inet_firewall`, `attacker_0` -> `attacker0`) and `netflows/`.
 
 ## 2. Original pipeline on x86-64 with AVX2

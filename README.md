@@ -8,7 +8,7 @@ The project combines:
 
 - LSTM-based flow classification
 - Structured attack progression knowledge
-- DeepProbLog neuro-symbolic reasoning
+- Neuro-symbolic reasoning with DeepLog
 
 The goal is to enhance detection consistency and interpretability for multi-phase cyber attacks.
 
@@ -26,9 +26,18 @@ DeepChronos augments neural classifiers with symbolic constraints encoding multi
 
 ## Repository Structure
 
-See:
+| Folder | Content |
+|---|---|
+| `src/datasets/` | download, processing and loading of the datasets |
+| `src/models/` | LSTM baselines and DeepChronos (`deepchronos/`: `programs/*.pl` and `rules.py`, the logic) |
+| `src/run/` | main table, single runs, figures |
+| `src/evaluation/`, `src/utils/` | metrics, training loop, checkpoints, settings |
+| `pretrained/` | the paper's detectors of malicious windows, where the `pretrained` models start from |
+| `reports/main_table/` | results and figures of this code, next to the paper's |
+| `src/deepproblog/`, `src/baselines/`, `src/flow_processing/`, `src/feature_engineering/`, `notebooks/`, `Kitsune/`, `reports/{aitv2,darpa2000}/` | original code and results of the paper |
 
-→ `docs/project_structure.md`
+`data/` and `experiments/` are created by the runs and are not in the repository. The original
+experiments of the paper are in the git tag `paper-original`.
 
 
 ## Installation
@@ -53,6 +62,7 @@ at once use the GPU better: 4 is the best on an M3 Pro (`src/run/main_table.py -
 ## Datasets
 
 Datasets are downloaded and processed on first use, see `src/datasets/README.md`.
+Their attacks and phases are described in `docs/datasets.md`.
 
 
 ## Main table: LSTM baselines and DeepChronos
@@ -61,7 +71,7 @@ Datasets are downloaded and processed on first use, see `src/datasets/README.md`
 uv run python -m src.run.main_table run --jobs 4 --device mps     # CUDA: --jobs 1 --device cuda
 uv run python -m src.run.main_table summarize                     # reports/main_table/*.csv
 uv run python -m src.run.figures                                  # reports/main_table/figures/
-uv run pytest -m golden    # equivalence with the original pipeline and the paper's runs
+uv run pytest              # tests; those on the paper's runs need the experiments/ of the tag paper-original
 ```
 
 `--models` and `--datasets` select a part of the table. `src.run.figures` draws the paper's
@@ -74,7 +84,7 @@ DeepChronos comes in four models, `deepchronos_<logic>_<training>`:
   (ports, protocol, direction);
 - training `endtoend`: the LSTM is trained through the logic from random weights; `pretrained`: it
   starts from a detector of malicious windows, by default the one of the paper's runs (in
-  `experiments/`, not in the repository; `--pretrained_net` of `src.run.train_and_test` sets another).
+  `pretrained/`; `--pretrained_net` of `src.run.train_and_test` sets another).
 
 The logic programs (`src/models/deepchronos/programs/`) run on
 [DeepLog](https://pypi.org/project/pydeeplog/) and replace those written for DeepProbLog
@@ -83,6 +93,11 @@ probabilities and the attributes of the flow, as tensors. The tests check that i
 probabilities and gradients of the original program on every kind of context
 (`tests/test_deepchronos.py`), and the answers that DeepProbLog saved for the paper's networks
 (`tests/test_reference_deepchronos.py`).
+
+The same logic is also written in Python, in `src/models/deepchronos/rules.py`: one rule per attack
+phase, for example `internal & flow.tcp & (flow.http_port | flow.https_port)`. Both give the same
+answers and share the LSTM, the loss and the training. `--rules python` of `src.run.train_and_test`
+uses it (its outputs end in `_pyrules`); the main table uses the `.pl` programs.
 
 Runs can be stopped at any time and continued, as in MIA_Bench. Each run saves a checkpoint
 after every epoch. Stop the runner with Ctrl-C, `kill <pid>` (the pid is in `status`) or by
@@ -98,30 +113,3 @@ uv run python -m src.run.main_table status      # done / running / interrupted a
 Every file that a later run takes as done because it exists (checkpoints, run outputs, dataset
 stages) is written under a temporary name, forced to disk and then renamed, so a kill or a
 crash never leaves a partial one (`src/utils/locks.py`).
-
-
-## Data Preprocessing
-
-The project uses the DARPA 2000 dataset.
-
-Full preprocessing instructions (PCAP → Zeek → labeled flows):
-
-→ docs/preprocessing.md
-
-Dataset description:
-
-→ docs/datasets.md
-
-
-## Running Experiments
-
-Reproducibility instructions:
-
-→ docs/experiments.md
-
-Experiments are organized under:
-
-```bash
-experiments/darpa2000/s1_inside/
-```
-

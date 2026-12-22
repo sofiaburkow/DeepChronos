@@ -19,8 +19,11 @@ ALLOWED_MODELS = NEURAL_MODELS + DEEPCHRONOS_MODELS
 
 
 def import_model(model: str, input_dim: int, num_classes: int, dataset: str = None,
-                 attribute_names: list[str] = None) -> nn.Module:
-    """DeepChronos also needs the dataset, whose rules it uses, and the names of the flow attributes."""
+                 attribute_names: list[str] = None, rules: str = "pl") -> nn.Module:
+    """
+    DeepChronos also needs the dataset, whose rules it uses, the names of the flow attributes, and
+    where the rules are written: "pl" (deepchronos/programs/) or "python" (deepchronos/rules.py).
+    """
     if model not in ALLOWED_MODELS:
         raise ValueError(f"Model {model!r} not recognized, expected one of {ALLOWED_MODELS}")
     if model in NEURAL_MODELS:
@@ -31,4 +34,4 @@ def import_model(model: str, input_dim: int, num_classes: int, dataset: str = No
 
     logic = model.removeprefix("deepchronos_").rsplit("_", 1)[0]
     return build_deepchronos(dataset, logic, input_dim=input_dim, num_classes=num_classes,
-                             attribute_names=attribute_names)
+                             attribute_names=attribute_names, rules=rules)

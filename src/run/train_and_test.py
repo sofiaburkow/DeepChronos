@@ -49,7 +49,8 @@ logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
 
 
 def run_name(args) -> str:
-    return f"{args.model}_{args.feature_group}_w{args.window_size}_seed{args.seed}"
+    name = f"{args.model}_{args.feature_group}_w{args.window_size}_seed{args.seed}"
+    return f"{name}_pyrules" if args.rules == "python" else name
 
 
 def checkpoint_dir(out_dir, name: str):
@@ -59,7 +60,7 @@ def checkpoint_dir(out_dir, name: str):
 # Arguments that define a run: a checkpoint saved with other values is not continued. The
 # number of epochs may grow (no schedule depends on it); device and threads may change.
 RUN_SETTINGS = ("dataset", "scenario", "window_size", "feature_group", "split_ratio", "split_seed",
-                "model", "pretrained_net", "batch_size", "learning_rate", "seed")
+                "model", "pretrained_net", "rules", "batch_size", "learning_rate", "seed")
 
 
 def load_split(args, split: str):
@@ -129,7 +130,8 @@ def train_and_test(args, device, name, out_dir, checkpoint):
     test_batches = WindowBatcher(test_set, args.eval_batch_size, device, sampling="sequential")
 
     model = import_model(args.model, input_dim=train_set.num_features, num_classes=train_set.num_classes,
-                         dataset=args.dataset, attribute_names=getattr(train_set, "attribute_names", None))
+                         dataset=args.dataset, attribute_names=getattr(train_set, "attribute_names", None),
+                         rules=args.rules)
     if args.pretrained_net:
         model.network.load_state_dict(torch.load(args.pretrained_net, map_location="cpu", weights_only=True))
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)

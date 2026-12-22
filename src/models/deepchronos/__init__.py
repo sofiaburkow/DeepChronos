@@ -4,12 +4,13 @@ that turns the score and the context of the flow into an attack phase.
 
     programs/<dataset>_temp.pl            T:   the phase follows from the phases already seen
     programs/<dataset>_temp_context.pl    T+R: ... and the flow must fit the rule of the phase
+    rules.py                              the same logic in Python (rules="python")
 
     window     [B, w, F] -> LSTM + softmax -> P(benign), P(malicious)  \\
                                                                         circuit -> P(class) [B, C]
     attributes [B, A], 0/1 (phases seen, ports, protocol, ...) --------/
 
-The program is compiled once, when the model is built. The attributes are inputs of the circuit,
+The logic is compiled once, when the model is built. The attributes are inputs of the circuit,
 like the LSTM's outputs, so a batch of flows with any mix of contexts goes through it at once.
 """
 
@@ -25,11 +26,14 @@ from deeplog.grounding.prolog import SimpleGrounder
 from deeplog.grounding.prolog.parser import str_to_rules
 from deeplog.systems.deepproblog import Solver, compile_to_module
 
+from src.models.deepchronos.formulas import compile_formulas
+from src.models.deepchronos.rules import class_formulas
 from src.models.neural.lstm import LSTMClassifier
 
 
 PROGRAMS = Path(__file__).parent / "programs"
 LOGICS = ("temp", "temp_context")
+RULES = ("pl", "python")  # where the logic is written: programs/*.pl or rules.py, with the same answers
 NETWORK_ATOMS = ("net1(x,benign)", "net1(x,malicious)")  # the order of the LSTM's outputs
 
 
@@ -66,17 +70,16 @@ def compile_program(program: str, num_classes: int) -> tuple[nn.Module, list[str
 class DeepChronos(nn.Module):
     """
     Args:
-        program: text of the logic program.
+        circuit: the compiled logic, [B, 2 + A] -> [B, C] (compile_program or compile_formulas).
+        used: names of the A attributes that the circuit takes.
         input_dim: features per flow.
-        num_classes: benign and the attack phases.
         attribute_names: columns of the attributes tensor (AttackDataset.attribute_names).
     """
 
-    def __init__(self, program: str, input_dim: int, num_classes: int, attribute_names: list[str],
+    def __init__(self, circuit: nn.Module, used: list[str], input_dim: int, attribute_names: list[str],
                  hidden_dim: int = 64):
         super().__init__()
         self.network = LSTMClassifier(input_dim=input_dim, hidden_dim=hidden_dim, output_dim=2, with_softmax=True)
-        circuit, used = compile_program(program, num_classes)
         # Not registered as a submodule: it has no weights to train or save, and it stays on the CPU
         # when the model moves to the GPU. It is a chain of many small operations, which a GPU
         # starts one by one: on MPS they take 6-12 ms per training step, on the CPU 0-2 ms.
@@ -102,11 +105,20 @@ def query_loss(probabilities: torch.Tensor, labels: torch.Tensor) -> torch.Tenso
 
 
 def build_deepchronos(dataset: str, logic: str, input_dim: int, num_classes: int,
-                      attribute_names: list[str]) -> DeepChronos:
+                      attribute_names: list[str], rules: str = "pl") -> DeepChronos:
+    """num_classes: benign and the attack phases. rules: where the logic is written, one of RULES."""
     if logic not in LOGICS:
         raise ValueError(f"Unknown logic {logic!r}, expected one of {LOGICS}")
-    program = (PROGRAMS / f"{dataset}_{logic}.pl").read_text()
-    return DeepChronos(program, input_dim=input_dim, num_classes=num_classes, attribute_names=attribute_names)
+    if rules == "pl":
+        circuit, used = compile_program((PROGRAMS / f"{dataset}_{logic}.pl").read_text(), num_classes)
+    elif rules == "python":
+        classes = class_formulas(dataset, logic)
+        if len(classes) != num_classes:
+            raise ValueError(f"rules.py gives {len(classes)} classes for {dataset}, the dataset has {num_classes}")
+        circuit, used = compile_formulas(classes)
+    else:
+        raise ValueError(f"Unknown rules {rules!r}, expected one of {RULES}")
+    return DeepChronos(circuit, used, input_dim=input_dim, attribute_names=attribute_names)
 
 
-__all__ = ["DeepChronos", "LOGICS", "build_deepchronos", "compile_program", "query_loss"]
+__all__ = ["DeepChronos", "LOGICS", "RULES", "build_deepchronos", "compile_program", "query_loss"]

@@ -2,7 +2,7 @@ import argparse
 from pathlib import Path
 
 from src.models import ALLOWED_MODELS
-from .variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER
+from .variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER, DEFAULT_PRETRAINED_FOLDER
 
 
 # Main-table configuration of the paper (window sizes selected by the ablation study)
@@ -10,8 +10,8 @@ DEFAULT_SCENARIO = {"ait": "santos", "darpa": "s1_inside"}
 DEFAULT_WINDOW = {"ait": 100, "darpa": 10}
 # Detector of malicious windows that the paper's pretrained models start from (src/deepproblog/pretrain.py)
 PAPER_PRETRAINED_NET = {
-    "ait": "aitv2/santos/deepproblog/pretrained_nets/base/w100/full/models/multiclass.pth",
-    "darpa": "darpa2000/s1_inside/deepproblog/pretrained_nets/base/w10/full/models/multiclass.pth",
+    "ait": "ait_santos_w100.pth",
+    "darpa": "darpa_s1_inside_w10.pth",
 }
 
 
@@ -29,7 +29,10 @@ def get_arguments(argv=None):
     parser.add_argument("--model", type=str, default="lstm_multiclass", choices=list(ALLOWED_MODELS))
     parser.add_argument("--pretrained_net", type=Path, default=None,
                         help="initial weights of the LSTM of the deepchronos_*_pretrained models, a detector of "
-                             "malicious windows; default: the one of the paper's runs, in the experiments folder")
+                             "malicious windows; default: the one of the paper's runs, in pretrained/")
+    parser.add_argument("--rules", type=str, default=None, choices=["pl", "python"],
+                        help="where the logic of the deepchronos models is written: the .pl programs (default) or "
+                             "src/models/deepchronos/rules.py, with the same answers")
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--eval_batch_size", type=int, default=1024,
                         help="batch size of the test predictions; it does not change them, only the memory "
@@ -47,8 +50,12 @@ def get_arguments(argv=None):
 
     args.scenario = args.scenario or DEFAULT_SCENARIO[args.dataset]
     args.window_size = args.window_size or DEFAULT_WINDOW[args.dataset]
+    if args.model.startswith("deepchronos_"):
+        args.rules = args.rules or "pl"
+    elif args.rules:
+        parser.error(f"--rules is only for the deepchronos models, not {args.model}")
     if args.model.endswith("_pretrained"):
-        args.pretrained_net = args.pretrained_net or DEFAULT_EXPERIMENTS_FOLDER / PAPER_PRETRAINED_NET[args.dataset]
+        args.pretrained_net = args.pretrained_net or DEFAULT_PRETRAINED_FOLDER / PAPER_PRETRAINED_NET[args.dataset]
     elif args.pretrained_net:
         parser.error(f"--pretrained_net is only for the deepchronos_*_pretrained models, not {args.model}")
     return args

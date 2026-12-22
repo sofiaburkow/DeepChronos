@@ -6,7 +6,7 @@ Run the original (main-branch) AIT pipeline and save the order of its final rows
 
 Meant to run on x86-64 with AVX2 and numpy 2.2.6 / pandas 2.3.3 / scikit-learn 1.7.2, the
 setting in which the paper's data was built (see README.md for the Docker command). Needs only
-these three packages and a checkout of the main branch (--main-src).
+these three packages and a checkout of the original code, the tag paper-original (--main-src).
 
 Inputs (--work): flows/<host>_flows.csv with the host names of the main branch (inet_firewall,
 attacker0), from Zeek conn.logs equal to those of Zeek 7.2 - 8.0, and netflows/ with the three
@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--main-src", type=Path, required=True, help="checkout of the main branch")
+parser.add_argument("--main-src", type=Path, required=True, help="checkout of the tag paper-original")
 parser.add_argument("--work", type=Path, required=True)
 parser.add_argument("--sim-start", default="2022-01-14 00:00")  # santos
 parser.add_argument("--sim-end", default="2022-01-18 00:00")
