@@ -1,222 +1,116 @@
 """
 DARPA 2000 LLDOS 1.0 dataset implementation.
 
-This dataset includes two scenarios:
-- s1_inside: Inside network traffic
+Scenarios:
+- s1_inside: inside network traffic
 - s1_dmz: DMZ network traffic
 
-Download: Available from official DARPA repositories
+Raw data: the full tcpdump plus one tcpdump per attack phase. The repository ships them
+as data/raw/darpa2000/<scenario>.tar.gz (the inputs of the original pipeline); otherwise
+they are downloaded from the MIT Lincoln Laboratory archive.
 """
 
-from collections import defaultdict
 import os
-import logging
 import shutil
 import subprocess
 import tempfile
+from collections import defaultdict
 from pathlib import Path
-from typing import Optional
 
-import pandas as pd
 import numpy as np
 
-
-from deepproblog.query import Query
-from problog.logic import Term, Constant
-
-from src.datasets.base import (
-    AttackDataset,
-    logger,
-)
-from src.feature_engineering.features import BASE_FEATURES, PORT_AWARE_FEATURES, DPL_FEATURES
-
-from src.datasets.preprocess.pcap_to_zeek import run_zeek, process_darpa
-from src.datasets.preprocess.zeek_conn_to_csv import zeek_to_csv_darpa
+from src.datasets.base import AttackDataset, logger
 from src.datasets.preprocess.label_flows import label_darpa_flows
-from src.datasets.features.statistical_features import compute_behavioral_features
+from src.datasets.preprocess.pcap_to_zeek import process_darpa
+from src.datasets.preprocess.zeek_conn_to_csv import zeek_to_csv_darpa
+from src.utils.locks import replace_atomically
+from src.utils.variables import PATH_REPO
+
+
+BUNDLED_RAW_DIR = PATH_REPO / "data" / "raw" / "darpa2000"
 
 
 class DARPADataset(AttackDataset):
-    """
-    DARPA 2000 LLDOS 1.0 dataset.
-    Handles raw PCAP processing, flow extraction, and feature engineering.
-    
-    Can be wrapped for specific use cases:
-        LSTM:  lstm_ds = LSTMWrapper(DARPADataset(...))
-        DeepProbLog: dpl_ds = DeepProbLogWrapper(DARPADataset(...))
-    
-    Or use factory functions for convenience:
-        lstm_ds = DARPALSTMDataset(...)
-        dpl_ds = DARPADeepProbLogDataset(...)
-    """
-    
+    """DARPA 2000 LLDOS 1.0: 5 attack phases."""
+
     dataset_name = "darpa"
     data_folder = "darpa"
-    num_attack_phases = 3  # DARPA dataset has 3 attack phases
+    num_attack_phases = 5
 
-    # DARPA datasets are typically available from:
     # https://archive.ll.mit.edu/ideval/data/2000/LLS_DDOS_1.0.html
-    download_urls = {'s1_inside': 'https://archive.ll.mit.edu/ideval/data/2000/LLS_DDOS_1.0/data_and_labeling/LLS_DDOS_1.0.tar.gz',
-                    's1_dmz': 'https://archive.ll.mit.edu/ideval/data/2000/LLS_DDOS_1.0/data_and_labeling/LLS_DDOS_1.0.tar.gz'}
+    download_urls = {
+        "s1_inside": "https://archive.ll.mit.edu/ideval/data/2000/LLS_DDOS_1.0/data_and_labeling/LLS_DDOS_1.0.tar.gz",
+        "s1_dmz": "https://archive.ll.mit.edu/ideval/data/2000/LLS_DDOS_1.0/data_and_labeling/LLS_DDOS_1.0.tar.gz",
+    }
 
     VALID_SCENARIOS = ["s1_inside", "s1_dmz"]
-    
+
     def __init__(self, *args, **kwargs):
-        if kwargs.get('scenario') not in self.VALID_SCENARIOS:
-            raise ValueError(
-                f"Invalid scenario: {kwargs.get('scenario')}. "
-                f"Must be one of {self.VALID_SCENARIOS}"
-            )
+        scenario = kwargs.get("scenario", args[0] if args else None)
+        if scenario not in self.VALID_SCENARIOS:
+            raise ValueError(f"Invalid scenario: {scenario}. Must be one of {self.VALID_SCENARIOS}")
         super().__init__(*args, **kwargs)
-    
-    def _check_unzipped_downloaded_dataset(self) -> bool:
-        unzipped_dataset_dir = self.raw_path / "data_and_labeling"
-        target_dir = self.raw_path / "data_and_labeling" / f"tcpdump_{self.scenario.split('_')[-1]}"
-        unzipped_full_file = target_dir / f"LLS_DDOS_1.0-{self.scenario.split('_')[-1]}.dump"
-        unzipped_phase_files = list(target_dir.glob("phase-*-tcpdump-out-dump"))
-        print(unzipped_full_file.exists())
-        print(len(unzipped_phase_files))
-        if unzipped_full_file.exists() and len(unzipped_phase_files) == 5:
-            logger.info(f"Found DARPA dataset in unzipped form: {unzipped_dataset_dir}")
-            return True
-    
 
-    def _check_zipped_downloaded_dataset(self) -> bool:
-        zipped_file = self.raw_path / "original_data.tar.gz"
-        if zipped_file.exists():
-            logger.info(f"Found DARPA dataset archive: {zipped_file}")
-            return True
-        return False
+    # ------------------------------------------------------------------
+    # Raw data
+    # ------------------------------------------------------------------
 
+    @property
+    def _sensor(self) -> str:
+        return self.scenario.split("_")[-1]  # inside / dmz
 
-    def _download_dataset(self):
-        """
-        Download DARPA dataset if not already present.
-        Note: DARPA datasets are often large and may require manual download.
-        """
-        url = self.download_urls.get(self.scenario)
-        if not url:
-            raise ValueError(f"No download URL for scenario {self.scenario}")
-        
-        if self._check_unzipped_downloaded_dataset():
-            logger.info(f"DARPA dataset already unzipped, skipping download, but cleaning it up")
-            self._cleanup_downloaded_dataset()
-            return
-        elif self._check_zipped_downloaded_dataset():
-            logger.info(f"DARPA dataset already downloaded as archive, skipping download, but extracting it")
-            self._extract_dataset()
-            self._cleanup_downloaded_dataset()
-            return
-        else:
-            # Use wget or curl to download the dataset
-            logger.info(f"Downloading DARPA dataset from {url} to {self.raw_path}")
-            try:
-                subprocess.run(["curl", "-o", "original_data.tar.gz", url], cwd=str(self.raw_path), check=True)
-                logger.info(f"Downloaded DARPA dataset to {self.raw_path}")
-            except subprocess.CalledProcessError as e:
-                logger.error(f"Failed to download DARPA dataset: {e}")
-                raise RuntimeError(f"Failed to download DARPA dataset: {e}")
-            self._extract_dataset()
-            self._cleanup_downloaded_dataset()
-            
+    @property
+    def _full_dump(self) -> Path:
+        return self.raw_path / f"LLS_DDOS_1.0-{self._sensor}.dump"
 
-    def _extract_dataset(self):
-        # Unzip the downloaded tar.gz file
-        try:
-            subprocess.run(["tar", "-xzf", str(self.raw_path / "original_data.tar.gz"), "-C", str(self.raw_path)], check=True)
-            logger.info(f"Extracted DARPA dataset to {self.raw_path}")
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Failed to extract DARPA dataset: {e}")
-            raise RuntimeError(f"Failed to extract DARPA dataset: {e}")
-
-
-    def _cleanup_downloaded_dataset(self):
-        # Move the extracted files to the expected raw_path structure
-        target_dir = self.raw_path / "data_and_labeling" / f"tcpdump_{self.scenario.split('_')[-1]}"
-        found_files = list(target_dir.glob("*-tcpdump-out-dump"))
-        for file in found_files:
-            shutil.move(str(file), str(self.raw_path / file.name))
-        shutil.move(str(target_dir / f"LLS_DDOS_1.0-{self.scenario.split('_')[-1]}.dump"), str(self.raw_path / f"LLS_DDOS_1.0-{self.scenario.split('_')[-1]}.dump"))
-        # Delete the original tar.gz file and extracted directory
-        os.remove(str(self.raw_path / "original_data.tar.gz"))
-        shutil.rmtree(str(self.raw_path / "data_and_labeling"))
-
+    def _phase_dumps(self) -> list[Path]:
+        return [self.raw_path / f"phase-{i}-tcpdump-out-dump" for i in range(1, self.num_attack_phases + 1)]
 
     def _validate_raw_data(self) -> bool:
-        """Check if DARPA raw PCAP files exist."""
-        # Check for at least one phase PCAP file
-        to_be_found_phase_files = [self.raw_path / f"phase-{i}-tcpdump-out-dump" for i in range(1, 6)]
-        found_phase_files = list(self.raw_path.glob("phase-*-tcpdump-out-dump"))
-        if not set(found_phase_files) == set(to_be_found_phase_files):
-            logger.warning(f"Expected DARPA phase files: {to_be_found_phase_files}, but found: {found_phase_files}")
-            return False
-        
-        if not (self.raw_path / f"LLS_DDOS_1.0-{self.scenario.split('_')[-1]}.dump").exists():
-            logger.warning(f"Expected DARPA full PCAP file: {self.raw_path / f'LLS_DDOS_1.0-{self.scenario.split('_')[-1]}.dump'} not found")
-            return False
-        
-        logger.info(f"Found {len(found_phase_files)} DARPA phase files and full PCAP file in {self.raw_path}")
-        return True
-    
+        return self._full_dump.exists() and all(p.exists() for p in self._phase_dumps())
+
+    def _download_dataset(self):
+        self.raw_path.mkdir(parents=True, exist_ok=True)
+        bundled = BUNDLED_RAW_DIR / f"{self.scenario}.tar.gz"
+        if bundled.exists():
+            logger.info(f"[darpa] Extracting bundled raw data {bundled}")
+            # Into a temporary folder, then each dump moved in whole: a dump is never partial
+            with tempfile.TemporaryDirectory(dir=self.raw_path) as tmp:
+                subprocess.run(["tar", "-xzf", str(bundled), "-C", tmp, "--strip-components=1"], check=True)
+                for file in Path(tmp).iterdir():
+                    replace_atomically(self.raw_path / file.name, lambda dst, src=file: os.replace(src, dst))
+            return
+
+        archive = self.raw_path / "LLS_DDOS_1.0.tar.gz"
+        if not archive.exists():
+            url = self.download_urls[self.scenario]
+            logger.info(f"[darpa] Downloading {url}")
+            replace_atomically(
+                archive, lambda tmp: subprocess.run(["curl", "-L", "--fail", "--retry", "3", "-o", str(tmp), url], check=True)
+            )
+        subprocess.run(["tar", "-xzf", str(archive), "-C", str(self.raw_path)], check=True)
+        source = self.raw_path / "data_and_labeling" / f"tcpdump_{self._sensor}"
+        for file in list(source.glob("phase-*-tcpdump-out-dump")) + [source / self._full_dump.name]:
+            replace_atomically(self.raw_path / file.name, lambda dst, src=file: shutil.move(str(src), str(dst)))
+        shutil.rmtree(self.raw_path / "data_and_labeling", ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Preprocessing: pcaps -> labeled flows (src/flow_processing of the original pipeline)
+    # ------------------------------------------------------------------
+
     def _run_preprocessing(self):
-        """
-        Run Zeek processing on PCAP files to extract flow records.
-        
-        Steps:
-        1. Convert PCAP files to Zeek conn.log using pcap_to_zeek
-        2. Convert conn.log to CSV using zeek_conn_to_csv
-        3. Label flows using attack metadata with label_flows
-        """
-        logger.info(f"[{self.dataset_name}] Preprocessing {self.scenario}")
-        
-        # Step 1: PCAP to Zeek
-        self._run_pcap_to_zeek()
-        
-        # Step 2: Zeek logs to CSV
-        self._run_zeek_to_csv()
-        
-        # Step 3: Label flows
-        self._run_label_flows()
+        expected_logs = [self.zeek_dir / "all_conn.log"] + [
+            self.zeek_dir / f"phase{i}_conn.log" for i in range(1, self.num_attack_phases + 1)
+        ]
+        if not all(p.exists() for p in expected_logs):
+            logger.info(f"[darpa] Running Zeek on {self.raw_path}")
+            process_darpa(self.raw_path, self.zeek_dir)
+        zeek_to_csv_darpa(zeek_dir=self.zeek_dir, flows_dir=self.flows_dir, overwrite=True)
+        label_darpa_flows(flows_dir=self.flows_dir, out_dir=self.data_scenario_path, overwrite=True)
 
-        # Step 4: Clean up intermediate files
-        self._clean_up_intermediate_files()
-
-    
-    def _run_pcap_to_zeek(self):
-        """Convert PCAP files to Zeek conn.log files."""
-        
-        if (self.zeek_dir / "all_conn.log").exists() and (self.zeek_dir / "phase1_conn.log").exists():
-            logger.info(f"Zeek logs already exist, skipping pcap_to_zeek")
-            return
-        
-        logger.info(f"Converting PCAP files to Zeek logs in {self.zeek_dir}")
-        process_darpa(self.raw_path, self.zeek_dir)
-    
-    def _run_zeek_to_csv(self):
-        """Convert Zeek conn.log to CSV format."""
-        
-        if (self.flows_dir / "all_flows.csv").exists():
-            logger.info(f"CSV flows already exist, skipping zeek_conn_to_csv")
-            return
-        
-        logger.info(f"Converting Zeek logs to CSV in {self.flows_dir}")
-        zeek_to_csv_darpa(
-            zeek_dir=self.zeek_dir,
-            flows_dir=self.flows_dir,
-            overwrite=True
-        )
-    
-    def _run_label_flows(self):
-        """Label flows with attack phase information."""
-
-        if (self.data_scenario_path / "all_flows_labeled.csv").exists():
-            logger.info(f"Labeled flows already exist, skipping label_flows")
-            return
-        
-        logger.info(f"Labeling flows in {self.data_scenario_path}")
-        label_darpa_flows(flows_dir=self.flows_dir,
-                        out_dir=self.data_scenario_path,
-                        overwrite=False)
+    # ------------------------------------------------------------------
+    # Symbolic representation (DeepProbLog / DeepLog), revisited in step 2
+    # ------------------------------------------------------------------
 
     def _to_deepproblog(self):
         """Convert dataset to DeepProbLog compatible format."""
@@ -318,7 +212,11 @@ class DARPADataset(AttackDataset):
         print(f"[✓] Converted dataset into DeepProbLog compatible processing with {len(self.data)} samples.")
     
 
-    def to_query(self, i):  
+    def to_query(self, i):
+        # TODO(step 2): revisit together with the DeepLog port.
+        from deepproblog.query import Query
+        from problog.logic import Constant, Term
+
         ex = self.data[i]
         flags = ex["flags"]
 

@@ -7,9 +7,18 @@ from collections import defaultdict, deque
 WINDOW_SECONDS = 60
 
 
-def compute_behavioral_features(df, window_seconds: int = WINDOW_SECONDS):
+def compute_behavioral_features(df, window_seconds: int = WINDOW_SECONDS, sort_flows=None):
+    """
+    60 s behavioral features of every flow, computed in start_time order.
 
-    df = df.sort_values("start_time").reset_index(drop=True)
+    Each feature counts the flows of the same source (or destination) processed so far within
+    the last 60 s, so flows with equal start times depend on their order. sort_flows orders
+    the flows (see src.datasets.preprocess.legacy_order); the default is a stable sort.
+    """
+    if sort_flows is None:
+        df = df.sort_values("start_time", kind="stable").reset_index(drop=True)
+    else:
+        df = sort_flows(df)
 
     src_flow_queue = defaultdict(deque)
     dst_flow_queue = defaultdict(deque)

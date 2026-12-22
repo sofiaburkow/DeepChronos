@@ -1,126 +1,166 @@
-import os
-import argparse
-import random
-from pathlib import Path
+"""
+Train one model on one scenario and evaluate it on the test split.
+
+Neural baselines (paper protocol, src/baselines/lstm.py on the main branch):
+    Adam (lr 1e-3), batch 64, class-balanced sampling with replacement, cross-entropy on
+    logits, 50 epochs, no validation split / early stopping, model of the last epoch.
+
+Example:
+    uv run python -m src.run.train_and_test --dataset ait --model lstm_multiclass --seed 123
+
+Outputs, in <experiment_dir>/<dataset>/<scenario>/<study>/<model>/:
+    models/<run>.pth, predictions/<run>.npz (flow_idx, y_true, y_pred),
+    metrics/<run>.json, configs/<run>.json, history/<run>.json
+
+Stopping and continuing, as in MIA_Bench (src.utils.checkpoints, src.utils.locks): the state
+of the run is saved after every epoch in checkpoints/<run>/last.pt, deleted once the outputs are
+written. A run that stops (killed, crashed, shut down) loses at most its current epoch: the same
+command continues it from its last saved epoch, as if it had never stopped. A finished run (its
+metrics exist) is reused, not trained again; --overwrite trains it again from scratch. While a
+process trains a run it holds checkpoints/<run>/run.lock: another process that needs the run
+waits for it, then reuses or continues it. Outputs are written atomically, the metrics last.
+"""
+
+import json
+import logging
+import platform
+import shutil
+
 import numpy as np
+import pandas as pd
 import torch
 
-from deeplog.formula.predicates import Predicate
-
-from src.datasets.flow_datasets import (
-    load_windowed_data,
-    FlowTensorSource, 
-    FlowDPLDataset,
-)
-from src.networks.lstm import LSTMClassifier
-from src.evaluation.eval import get_confusion_matrix
-from src.evaluation.metrics import (
-    extract_cm,
-    compute_metrics, 
-    log_metrics,
-    save_dpl_metrics,
-)
-from src.evaluation.plots import save_plots
-from src.utils.system_monitor import SystemMonitor
-from src.utils.settings import get_arguments
+from src.datasets import WindowBatcher, get_dataset_class
+from src.evaluation.report import evaluate_predictions
+from src.evaluation.temporal import flow_start_times, phase_start_times
+from src.models import NEURAL_MODELS, import_model
+from src.utils.locks import FileLock, replace_atomically
 from src.utils.others import set_seed
-from src.models import import_model
-
-from src.datasets import AITDataset
-from src.datasets.utils import build_weighted_sampler
-from src.utils.trainer import Trainer, TrainingSettings
-
-def gather_data(data_dir: Path, scenario: str, model: str) -> tuple[AITDataset, AITDataset]:
-    if "lstm" in model:
-        data_mode = "torch"
-    elif "deeplog" in model:
-        data_mode = "deeplog"
-    elif "deepproblog" in model:
-        data_mode = "deepproblog"
-    else:
-        raise ValueError(f"Data mode not recognized in gather_data!")
-    train_dataset = AITDataset(data_dir=data_dir,
-                            scenario=scenario, 
-                            split="train",
-                            window_size=100,
-                            feature_group="base",
-                            split_ratio=0.7,
-                            seed=42,
-                            data_mode=data_mode
-                            )
-    
-    print(f"✓ AIT training dataset loaded for scenario '{scenario}': {len(train_dataset)} training samples")
-    # print(f"  - Training dataset example: {train_dataset[0]}")
-    # print(f"  - Training dataset example: {train_dataset[1000]}")
-    # print(f"  - Training dataset example: {train_dataset[7349]}")
-
-    test_dataset = AITDataset(data_dir=data_dir,
-                            scenario=scenario, 
-                            split="test",
-                            window_size=100,
-                            feature_group="base",
-                            split_ratio=0.7,
-                            seed=42,
-                            # transform_pipeline=train_dataset.transform_pipeline,
-                            data_mode=data_mode
-                            )  # Use the same pipeline as the training dataset
-
-    print(f"✓ AIT test dataset loaded for scenario '{scenario}': {len(test_dataset)} test samples")
-    # print(f"  - Test dataset example: {test_dataset[0]}")
-    # print(f"  - Test dataset example: {test_dataset[1000]}")
-    # print(f"  - Test dataset example: {test_dataset[7349]}")
-
-    return train_dataset, test_dataset
-    
+from src.utils.settings import get_arguments
+from src.utils.trainer import Trainer, get_device
 
 
-def main():
-    args = get_arguments()
+logger = logging.getLogger("train_and_test")
+logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
 
-    set_seed(seed=args.seed)
 
-    model = import_model(dataset=args.dataset,
-                        scenario=args.scenario,
-                        model=args.model)
-    
-    print(f"Loaded DeepLog model for dataset: {args.dataset}, scenario: {args.scenario}, model: {args.model}")
-    print(f"Model details: {model}")
+def run_name(args) -> str:
+    return f"{args.model}_{args.feature_group}_w{args.window_size}_seed{args.seed}"
 
+
+def checkpoint_dir(out_dir, name: str):
+    return out_dir / "checkpoints" / name
+
+
+# Arguments that define a run: a checkpoint saved with other values is not continued. The
+# number of epochs may grow (no schedule depends on it); device and threads may change.
+RUN_SETTINGS = ("dataset", "scenario", "window_size", "feature_group", "split_ratio", "split_seed",
+                "model", "batch_size", "learning_rate", "seed")
+
+
+def load_split(args, split: str):
+    cls = get_dataset_class(args.dataset)
+    return cls(
+        scenario=args.scenario,
+        split=split,
+        window_size=args.window_size,
+        feature_group=args.feature_group,
+        split_ratio=args.split_ratio,
+        seed=args.split_seed,
+        data_dir=args.data_dir,
+        data_mode="torch",
+    )
+
+
+OUTPUTS = ("models", "predictions", "configs", "history", "metrics")  # metrics last: it marks the run done
+SUFFIX = {"models": ".pth", "predictions": ".npz", "configs": ".json", "history": ".json", "metrics": ".json"}
+
+
+def output_path(out_dir, sub: str, name: str):
+    return out_dir / sub / f"{name}{SUFFIX[sub]}"
+
+
+def main(argv=None):
+    args = get_arguments(argv)
+    if args.model not in NEURAL_MODELS:
+        raise NotImplementedError(f"{args.model}: only the neural baselines are ported so far (step 1)")
+
+    if args.num_threads:
+        torch.set_num_threads(args.num_threads)
+    device = get_device(args.device)
+    name = run_name(args)
+    out_dir = args.experiment_dir / args.dataset / args.scenario / args.study / args.model
+    logger.info(f"Run {name} on {device}, outputs in {out_dir}")
+
+    # One process trains a run at a time; another one waits for it, then reuses or continues it
+    ckpt_dir = checkpoint_dir(out_dir, name)
+    lock = FileLock(ckpt_dir / "run.lock")
+    lock.acquire(on_wait=lambda holder: logger.info(
+        f"Another process ({holder}) is training {name}: waiting for it to finish"))
+    try:
+        metrics_path = output_path(out_dir, "metrics", name)
+        if metrics_path.exists() and not args.overwrite:
+            logger.info(f"Found a finished run of {name} in {out_dir}: reusing it (--overwrite trains it again)")
+            return json.loads(metrics_path.read_text())
+        if args.overwrite:  # train again from scratch: drop the run's outputs and checkpoint
+            for sub in reversed(OUTPUTS):
+                output_path(out_dir, sub, name).unlink(missing_ok=True)
+            (ckpt_dir / "last.pt").unlink(missing_ok=True)
+        metrics = train_and_test(args, device, name, out_dir, ckpt_dir / "last.pt")
+    finally:
+        lock.release()
+    # The run is complete: its checkpoint is no longer needed
+    shutil.rmtree(ckpt_dir, ignore_errors=True)
+    try:
+        ckpt_dir.parent.rmdir()  # checkpoints/, once no run of the model has one
+    except OSError:
+        pass
+    return metrics
+
+
+def train_and_test(args, device, name, out_dir, checkpoint):
+    # Same order of random draws as the original script: seed, data, sampler, model init
+    set_seed(args.seed)
+    train_set, test_set = load_split(args, "train"), load_split(args, "test")
+    train_batches = WindowBatcher(train_set, args.batch_size, device, sampling="weighted")
+    test_batches = WindowBatcher(test_set, args.eval_batch_size, device, sampling="sequential")
+
+    model = import_model(args.model, input_dim=train_set.num_features, num_classes=train_set.num_classes)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
-    loss_fn = torch.nn.CrossEntropyLoss()
+    trainer = Trainer(model, optimizer, torch.nn.CrossEntropyLoss(), device)
 
-    train_dataset, test_dataset = gather_data(data_dir=Path("datas3"), scenario=args.scenario, model=args.model)
-    y_train = np.asarray(train_dataset.labels)
-    sampler = build_weighted_sampler(y_train)
-    train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=args.batch_size, sampler=sampler)
-    test_loader = torch.utils.data.DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False)
+    settings = {k: getattr(args, k) for k in RUN_SETTINGS}
+    history = trainer.fit(train_batches, epochs=args.epochs, checkpoint=checkpoint, settings=settings)
+    train_time = float(sum(history.epoch_time))  # also over earlier, interrupted parts of the run
 
-    model_dir = Path("models") / args.model / args.dataset / args.scenario
-    os.makedirs(model_dir, exist_ok=True)
-
-    training_settings = TrainingSettings(
-        learning_rate=args.learning_rate,
-        n_epochs=args.epochs,
-        model_dir=model_dir/f"{args.model}.pt",
-        device=args.device,
-        save_best=True,
-        save_every=1,
-        log_interval=1,
-        early_stopping_patience=5
+    y_true, y_pred = trainer.predict(test_batches)
+    meta = pd.read_pickle(test_set.meta_path)
+    times = flow_start_times(meta, args.dataset)
+    metrics = evaluate_predictions(
+        y_true,
+        y_pred,
+        times=times.iloc[test_set.flow_idx].reset_index(drop=True),
+        phase_starts=phase_start_times(meta["phase"].to_numpy(), times),
+    )
+    logger.info(
+        f"{name}: macro F1 {metrics['macro_f1']:.4f}  FAR {metrics['false_alarm_rate']:.5f}  "
+        f"DR {metrics['detection_rate']:.4f}  CVR {metrics['causal_rate']:.4f}  RVR {metrics['regression_rate']:.4f}"
     )
 
-    
-    trainer = Trainer(
-        model=model,
-        optimizer=optimizer,
-        loss_fn=loss_fn,
-        train_loader=train_loader,
-        test_loader=test_loader,
-        settings=training_settings,
-    )
-
-    trainer.train()
-
+    # Save: each file whole or not at all, and the metrics, which mark the run done, last
+    config = {k: str(v) for k, v in vars(args).items()}
+    config.update(device=str(device), torch=torch.__version__, python=platform.python_version(),
+                  train_time_s=train_time, num_features=train_set.num_features)
+    writers = {
+        "models": lambda tmp: torch.save(model.state_dict(), tmp),
+        "predictions": lambda tmp: np.savez_compressed(tmp, flow_idx=test_set.flow_idx, y_true=y_true, y_pred=y_pred),
+        "configs": lambda tmp: tmp.write_text(json.dumps(config, indent=2)),
+        "history": lambda tmp: tmp.write_text(json.dumps(vars(history), indent=2)),
+        "metrics": lambda tmp: tmp.write_text(json.dumps(metrics, indent=2)),
+    }
+    for sub in OUTPUTS:
+        replace_atomically(output_path(out_dir, sub, name), writers[sub])
+    return metrics
 
 
 if __name__ == "__main__":

@@ -4,6 +4,8 @@ import argparse
 from pathlib import Path
 import re
 
+from src.utils.locks import replace_atomically
+
 
 def clean_tstat_columns(df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -149,8 +151,17 @@ def label_ait_flows(
         flows_dir: Path,
         labels_dir: Path,
         out_dir: Path, 
-        overwrite: bool
+        overwrite: bool,
+        sort_flows=None,
+        sensor_hosts=None,
     ):
+    """
+    Label the Zeek flows of every sensor host and write all_flows_labeled_unprocessed.csv.
+
+    sort_flows: function ordering the concatenated flows by start_time. The original code used
+    df.sort_values("start_time"), an unstable sort whose order of equal start times depends on
+    the CPU; the default is a stable sort (see src.datasets.preprocess.legacy_order).
+    """
 
     base_cols = ["src_ip", "dst_ip", "sport", "dport"]
 
@@ -173,7 +184,8 @@ def label_ait_flows(
         .set_index("end_hash")["label"]
     )
     
-    sensor_hosts = ["cloud_share", "inet-firewall", "internal_share", "intranet_server", "mail", "vpn", "webserver", "attacker_0"]
+    if sensor_hosts is None:
+        sensor_hosts = ["cloud_share", "inet-firewall", "internal_share", "intranet_server", "mail", "vpn", "webserver", "attacker_0"]
     dfs = []
     for sensor_host in sensor_hosts:
         print(f"\n=== Processing sensor host: {sensor_host} ===")
@@ -263,9 +275,13 @@ def label_ait_flows(
         dfs.append(df_labeled)
 
     df_all = pd.concat(dfs, ignore_index=True)
-    df_all = df_all.sort_values("start_time").reset_index(drop=True)
+    if sort_flows is None:
+        df_all = df_all.sort_values("start_time", kind="stable").reset_index(drop=True)
+    else:
+        df_all = sort_flows(df_all)
     output_file = out_dir / f"all_flows_labeled_unprocessed.csv"
     df_all.to_csv(output_file, index=False)
+    return df_all
 
 
 def label_darpa_flows(
@@ -318,7 +334,7 @@ def label_darpa_flows(
         print(f"[!] {output_file.name} already exists. Use --overwrite to replace.")
         return
 
-    df_all.to_csv(output_file, index=False)
+    replace_atomically(output_file, lambda tmp: df_all.to_csv(tmp, index=False))
 
     print("[✓] Labeling complete.")
     print(df_all["phase"].value_counts())

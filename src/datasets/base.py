@@ -1,116 +1,160 @@
+"""
+Base class for the multi-step attack (MSA) datasets.
 
+The processing reproduces the original (main-branch) pipeline:
+
+    raw pcaps -> Zeek conn.log -> flow CSV -> labeled flows (all_flows_labeled.csv)
+    -> behavioral features (all_flows_behavioral.csv)
+    -> per-flow feature matrix (MinMax + one-hot, fitted on ALL flows of the scenario)
+    -> sliding windows of `window_size` consecutive flows (sorted by start_time)
+    -> stratified 70/30 split of the windows (seed 123)
+
+A window starting at flow t contains flows t, ..., t + w - 1 and takes the label (and the
+logic features) of its last flow t + w - 1. This is exactly `build_sequences` +
+`temporal_split_windows` of the original pipeline.
+
+Storage differs from the original pipeline for efficiency, not in content: instead of
+materialising every window (N x w x F floats, >10 GB for AIT w100), we store the per-flow
+feature matrix once and the window start indices of each split. Windows are rebuilt by
+indexing, which also lets training gather batches directly on the GPU
+(see `src.datasets.batching.WindowBatcher`).
+
+Directory layout, per scenario:
+
+    <data_root>/<data_folder>/<scenario>/
+        raw/                                   downloaded archives, pcaps, netflows
+        interim/zeek_logs/, interim/flows/     intermediate Zeek outputs
+        all_flows_labeled.csv                  labeled flows
+        all_flows_behavioral.csv               labeled flows + behavioral features
+        processed/flows_meta.pkl               per-flow label + logic features (sorted)
+        processed/<feature_group>/features.npy per-flow network input (float32)
+        processed/<feature_group>/feature_names.json, transform.joblib
+        processed/w<window>/split_r<ratio>_s<seed>.npz   window start indices per split
+        build_info.json                        pipeline version of the outputs above
+
+Each stage runs only if its output is missing. Outputs written by an older PIPELINE_VERSION of a
+dataset are deleted and rebuilt (raw downloads are kept).
+"""
+
+import json
+import logging
 import os
 import shutil
-import pickle
-import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Optional, Dict, Tuple, Any
-from collections import Counter, defaultdict
-from urllib.parse import urlparse
+from typing import Any, Optional
 
+import joblib
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
-import scipy.sparse as sp
 
-from deepproblog.dataset import Dataset as DPLDataset
-
+from src.datasets.features.features import FEATURE_GROUPS, LOGIC_FEATURES
 from src.datasets.features.statistical_features import compute_behavioral_features
-from src.datasets.features.utils import build_sequences, check_phase_coverage, filter_features, pack_windows, process_features, sort_by_time, temporal_split_windows
-from src.datasets.features.features import BASE_FEATURES, DPL_FEATURES, PORT_AWARE_FEATURES, ALL_FEATURES
+from src.datasets.features.utils import (
+    check_phase_coverage,
+    filter_features,
+    process_features,
+)
+from src.datasets.preprocess.legacy_order import reference_path, sort_flows
+from src.utils.locks import replace_atomically, write_text_atomically
 from src.utils.variables import DEFAULT_DATASETS_FOLDER
 
 
+# Library logger: entry points configure handlers (e.g. logging.basicConfig(level=logging.INFO))
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-if not logger.handlers:
-    handler = logging.StreamHandler()
-    formatter = logging.Formatter('[%(name)s] %(levelname)s: %(message)s')
-    handler.setFormatter(formatter)
-    logger.addHandler(handler)
 
 
-class AttackDataset(Dataset, DPLDataset, ABC):
+class AttackDataset(Dataset, ABC):
+    """
+    Windowed flow dataset for one scenario and one split.
+
+    In "torch" mode an item is (window [w, F] float32, label long). Use
+    `src.datasets.batching.WindowBatcher` for fast batched iteration on a GPU.
+    """
+
     # Configuration (to be overridden by subclasses)
     dataset_name: str = None
     data_folder: str = None
-    num_attack_phases: int = 4  # Default number of attack phases
-    
-    # Default paths
+    num_attack_phases: int = None
+
     DATA_ROOT = DEFAULT_DATASETS_FOLDER
-    
+    DATA_MODES = ("torch", "deepproblog", "deeplog")
+
+    # Bump in a subclass when a change of its processing changes the outputs: existing builds
+    # are then rebuilt. Builds without build_info.json count as version 1.
+    PIPELINE_VERSION = 1
+
     def __init__(
         self,
-        data_dir: Optional[Path] = None,
-        scenario: str = None,
+        scenario: str,
         split: str = "train",
         window_size: int = 10,
         feature_group: str = "base",
         split_ratio: float = 0.7,
+        seed: int = 123,
+        data_dir: Optional[Path] = None,
         transform_pipeline: Optional[Any] = None,
-        seed: int = 42,
         data_mode: str = "torch",
+        cleanup: bool = False,
     ):
         """
-        Initialize the dataset.
-        
         Args:
-            data_dir: Root data directory (defaults to DATA_ROOT)
-            scenario: Dataset scenario (e.g., "santos", "s1_dmz")
-            split: "train" or "test"
-            window_size: Size of sliding window for sequences
-            feature_group: Feature group name ("base", "port_aware", "dpl", etc.)
-            split_ratio: Ratio of training data
-            seed: Random seed for reproducibility
-            transform_pipeline: Optional feature transformation pipeline
+            scenario: dataset scenario (e.g. "santos", "s1_inside").
+            split: "train" or "test".
+            window_size: number of consecutive flows per window.
+            feature_group: "flowonly", "base" or "portaware" (network input features).
+            split_ratio: fraction of windows in the training split.
+            seed: seed of the stratified train/test split (the original pipeline used 123).
+            data_dir: data root (defaults to $DEEPCHRONOS_DATA_DIR or <repo>/data).
+            transform_pipeline: a fitted feature pipeline from another scenario (cross-scenario
+                experiments). If given, features are transformed with it and not cached.
+            data_mode: "torch", "deepproblog" or "deeplog".
+            cleanup: delete raw/ and interim/ after processing (keeps the labeled flows).
         """
         if self.dataset_name is None:
             raise NotImplementedError("Subclass must set dataset_name")
-        
-        self.root_data_dir = Path(data_dir) if data_dir else self.DATA_ROOT
-        print(f"[{self.dataset_name}] Using data directory: {self.root_data_dir}")
-        self.data_dir = self.root_data_dir / self.data_folder
-        print(f"[{self.dataset_name}] Dataset path: {self.data_dir}")
+        if split not in ("train", "test"):
+            raise ValueError(f"split must be 'train' or 'test', got {split!r}")
+        if data_mode not in self.DATA_MODES:
+            raise ValueError(f"data_mode must be one of {self.DATA_MODES}, got {data_mode!r}")
+
         self.scenario = scenario
         self.split = split
-        self.window_size = window_size
-        self.feature_group = feature_group
+        self.window_size = int(window_size)
+        self.feature_group = FEATURE_GROUPS.canonical(feature_group)
         self.split_ratio = split_ratio
         self.seed = seed
-        assert data_mode in ["torch", "deepproblog", "deeplog"], "Data mode must be 'torch' or 'deepproblog' or 'deeplog'!"
         self.data_mode = data_mode
+        self.cleanup = cleanup
+        self._transform_pipeline = transform_pipeline
 
-        # Setup paths - new structure: data/{dataset}/{scenario}/{stage}/
+        # Paths
+        self.root_data_dir = Path(data_dir) if data_dir else Path(self.DATA_ROOT)
+        self.data_dir = self.root_data_dir / self.data_folder
         self.data_scenario_path = self.data_dir / self.scenario
-        print(f"[{self.dataset_name}] Scenario path: {self.data_scenario_path}")
         self.raw_path = self.data_scenario_path / "raw"
         self.interim_path = self.data_scenario_path / "interim"
         self.zeek_dir = self.interim_path / "zeek_logs"
         self.flows_dir = self.interim_path / "flows"
-        self.feature_path = self.data_scenario_path / feature_group / f"window_{self.window_size}"
-        self.numpy_path = self.feature_path / "numpy_data"
+        self.labeled_flows_path = self.data_scenario_path / "all_flows_labeled.csv"
+        self.behavioral_path = self.data_scenario_path / "all_flows_behavioral.csv"
+        self.processed_path = self.data_scenario_path / "processed"
+        self.meta_path = self.processed_path / "flows_meta.pkl"
+        self.feature_path = self.processed_path / self.feature_group
+        self.split_path = (
+            self.processed_path / f"w{self.window_size}" / f"split_r{self.split_ratio}_s{self.seed}.npz"
+        )
+        self.build_info_path = self.data_scenario_path / "build_info.json"
 
-        if transform_pipeline is not None:
-            self._transform_pipeline = transform_pipeline
-        else:
-            self._transform_pipeline = None  # Will hold the feature processing pipeline if needed
-        
-        if not self._check_preloaded_data():
-            # Create necessary directories
-            self._ensure_directories()
-            
-            # Execute pipeline
-            self._execute_preprocess_pipeline()
+        logger.info(f"[{self.dataset_name}/{self.scenario}] data directory: {self.data_scenario_path}")
 
-            # Build features and windowed sequences
-            self._build_features()
+        # Build whatever is missing, from the most to the least processed stage
+        self._prepare()
 
-            # Clean up intermediate files if needed
-            self._clean_up_intermediate_files()
-        
-        # Load data
+        # Load the split
         self._load_data()
 
         if self.data_mode == "torch":
@@ -119,342 +163,291 @@ class AttackDataset(Dataset, DPLDataset, ABC):
             self._to_deepproblog()
         elif self.data_mode == "deeplog":
             self._to_deeplog()
-        
-    
+
+    # ------------------------------------------------------------------
+    # Class-level information
+    # ------------------------------------------------------------------
+
+    @property
+    def num_classes(self) -> int:
+        return self.num_attack_phases + 1
+
+    @property
+    def class_names(self) -> list[str]:
+        return ["benign"] + [f"phase{i}" for i in range(1, self.num_attack_phases + 1)]
+
+    # ------------------------------------------------------------------
+    # Pipeline orchestration
+    # ------------------------------------------------------------------
+
+    def _prepare(self):
+        """Run the missing pipeline stages."""
+        self._discard_outdated_build()
+        if not self.labeled_flows_path.exists():
+            self._ensure_directories()
+            self._execute_preprocess_pipeline()
+        if not self.behavioral_path.exists():
+            self._compute_behavioral_features()
+        if not self.meta_path.exists():
+            self._compute_flow_meta()
+        if self._transform_pipeline is None and not (self.feature_path / "features.npy").exists():
+            self._compute_flow_features()
+        if not self.split_path.exists():
+            self._split_and_save_data()
+        if self.cleanup:
+            self._clean_up_intermediate_files()
+
+    def _derived_outputs(self) -> list[Path]:
+        """Everything the pipeline writes after obtaining the raw data."""
+        return [self.interim_path, self.labeled_flows_path, self.behavioral_path, self.processed_path]
+
+    def _discard_outdated_build(self):
+        """
+        Delete the outputs of an older pipeline version, so that they are rebuilt, and stamp
+        the directory with the current version (before building, so that an interrupted build
+        resumes instead of starting over).
+        """
+        version = 1
+        if self.build_info_path.exists():
+            version = json.loads(self.build_info_path.read_text()).get("pipeline_version", 1)
+        if version == self.PIPELINE_VERSION and self.build_info_path.exists():
+            return
+        outputs = [p for p in self._derived_outputs() if p.exists() or p.is_symlink()]
+        if version != self.PIPELINE_VERSION and outputs:
+            logger.warning(
+                f"[{self.dataset_name}/{self.scenario}] outputs of pipeline version {version} "
+                f"(current: {self.PIPELINE_VERSION}), rebuilding them"
+            )
+            for path in outputs:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                else:
+                    shutil.rmtree(path)
+        self.data_scenario_path.mkdir(parents=True, exist_ok=True)
+        write_text_atomically(self.build_info_path, json.dumps({"pipeline_version": self.PIPELINE_VERSION}, indent=2))
+
     def _ensure_directories(self):
-        """Create necessary directories."""
-        self.raw_path.mkdir(parents=True, exist_ok=True)
-        self.interim_path.mkdir(parents=True, exist_ok=True)
-        self.zeek_dir.mkdir(parents=True, exist_ok=True)
-        self.flows_dir.mkdir(parents=True, exist_ok=True)
-        self.feature_path.mkdir(parents=True, exist_ok=True)
-        self.numpy_path.mkdir(parents=True, exist_ok=True)
-    
+        for path in (self.raw_path, self.zeek_dir, self.flows_dir):
+            path.mkdir(parents=True, exist_ok=True)
+
     def _execute_preprocess_pipeline(self):
         """
-        Execute the reverse pipeline for memory efficiency.
-        
-        Checks stages in reverse order from most processed to least:
-        1. Windowed dataset (X/y files) → use directly
-        2. General features → construct windows from them
-        3. Labeled flows → engineer features then windows
-        4. Raw data → preprocess then engineer
-        5. Nothing → download then run all steps
+        Produce all_flows_labeled.csv:
+        raw data present -> preprocess; otherwise download (or extract local archives) first.
         """
-        logger.info(f"[{self.dataset_name}] Starting reverse pipeline for scenario: {self.scenario}")
-        
-        # Stage 3: Check if labeled flows exist
-        if self._check_labeled_flows_exist():
-            logger.info(f"[{self.dataset_name}] Labeled flows found, engineering features and windows")
-            return
-        
-        # Stage 4: Check if raw data is downloaded
         if self._validate_raw_data():
-            logger.info(f"[{self.dataset_name}] Raw data found, preprocessing and engineering")
-            self._run_preprocessing()
-            return
-        
-        # Stage 5: Download and run full pipeline
-        logger.info(f"[{self.dataset_name}] No data found at any stage, downloading dataset (if necessary) and running full pipeline")
-        self._download_dataset()
+            logger.info(f"[{self.dataset_name}] Raw data found, preprocessing")
+        else:
+            logger.info(f"[{self.dataset_name}] Raw data not found, obtaining it")
+            self._download_dataset()
+            if not self._validate_raw_data():
+                raise RuntimeError(f"[{self.dataset_name}] Raw data still incomplete in {self.raw_path}")
         self._run_preprocessing()
+        if not self.labeled_flows_path.exists():
+            raise RuntimeError(f"Preprocessing did not produce {self.labeled_flows_path}")
 
-    
     def _clean_up_intermediate_files(self):
-        """Optionally clean up intermediate files to save space."""
-        if self.raw_path.exists():
-            shutil.rmtree(self.raw_path)
-            logger.info(f"[{self.dataset_name}] Cleaned up raw data at {self.raw_path}")
-        if self.interim_path.exists():
-            shutil.rmtree(self.interim_path)
-            logger.info(f"[{self.dataset_name}] Cleaned up interim data at {self.interim_path}")
-    
+        """Delete raw and interim data (opt-in). Symlinked inputs are unlinked, never followed."""
+        for path in (self.raw_path, self.interim_path):
+            if path.is_symlink():
+                path.unlink()
+            elif path.exists():
+                shutil.rmtree(path)
+                logger.info(f"[{self.dataset_name}] Removed {path}")
 
     @abstractmethod
     def _download_dataset(self):
-        """Download and extract dataset. Override in subclass if needed."""
-        pass
+        """Download (or extract) the raw data into self.raw_path."""
 
-    
-    def _check_labeled_flows_exist(self) -> bool:
-        """
-        Check if labeled flows dataset exists.
-        Override in subclass to define flow file locations.
-        """
-        file_to_be_found = self.data_scenario_path / "all_flows_labeled.csv"
-        if file_to_be_found.exists():
-            logger.info(f"[{self.dataset_name}] Labeled flows confirmed: {file_to_be_found}")
-        return file_to_be_found.exists()
-
-
-    def _check_preloaded_data(self) -> bool:
-        """
-        Check if preloaded data (windowed features) exists.
-        Returns True if all necessary files are present, False otherwise.
-        """
-        required_files = [
-            self.numpy_path / f"X_{self.split}_{self.split_ratio}.npy",
-            self.numpy_path / f"y_{self.split}_{self.split_ratio}.npy",
-        ]
-        to_load_logic_features = self.define_features()
-        keyed_files = [self.numpy_path / f"{key}_{self.split}_{self.split_ratio}.npy" for key in to_load_logic_features]
-        required_files.extend(keyed_files)
-        all_exist = all(f.exists() for f in required_files)
-        if all_exist:
-            logger.info(f"[{self.dataset_name}] Preloaded windowed data found for split '{self.split}'")
-        else:
-            logger.info(f"[{self.dataset_name}] Preloaded windowed data not found, will compute from flows")
-        return all_exist
-
+    @abstractmethod
+    def _validate_raw_data(self) -> bool:
+        """Return True if the raw data needed by _run_preprocessing is present."""
 
     @abstractmethod
     def _run_preprocessing(self):
-        """
-        Run flow processing preprocessing steps.
-        """
-        pass
+        """Raw data -> self.labeled_flows_path."""
 
-    
-    @abstractmethod
-    def _validate_raw_data(self) -> bool:
-        """
-        Validate if raw data exists and is complete.
-        Override in subclass.
-        """
-        pass
-
-    def define_features(self) -> Dict[str, list]:
-        # Select feature group
-        if self.feature_group == "base":
-            features = BASE_FEATURES
-        elif self.feature_group == "port_aware":
-            features = PORT_AWARE_FEATURES
-        elif self.feature_group == "dpl":
-            features = DPL_FEATURES
-        else:
-            raise ValueError(f"Unknown feature group: {self.feature_group}")
-        additional_features = ["start_time", "src_ip", "dst_ip", "sport", "dport", "proto", "orig_index"] #, "service", "local_orig", "local_resp"]
-        features.extend(additional_features)
-        return features
+    # ------------------------------------------------------------------
+    # Feature engineering (same functions as the original pipeline)
+    # ------------------------------------------------------------------
 
     def load_labeled_flows(self) -> pd.DataFrame:
-        """Load labeled flow CSV file."""
-        flows_path = self.data_scenario_path / "all_flows_labeled.csv"
-        if not flows_path.exists():
-            raise FileNotFoundError(f"Flows not found: {flows_path}")
-        return pd.read_csv(flows_path)
-    
-    def _compute_behavioral_features(self) -> pd.DataFrame:
-        """Compute behavioral features from flows."""
-        # Load labeled flows
-        df_flows = self.load_labeled_flows()
-        # Compute behavioral features if not already done
-        behavioral_path = self.feature_path / "all_flows_behavioral.csv"
-        if not behavioral_path.exists():
-            logger.info(f"Computing behavioral features")
-            df_behavioral = compute_behavioral_features(df_flows)
-            df_behavioral.to_csv(behavioral_path, index=False)
-            logger.info(f"Saved behavioral features to {behavioral_path}")
-        else:
-            logger.info(f"Behavioral features already exist, will load from {behavioral_path}")
+        return pd.read_csv(self.labeled_flows_path)
+
+    def _sort_flows(self, df: pd.DataFrame, stage: str) -> pd.DataFrame:
+        """
+        Sort by start_time (stable); equal start times as at `stage` of the original pipeline,
+        if the scenario has a tie-order reference (see preprocess/legacy_order.py).
+        """
+        reference = reference_path(self.dataset_name, self.scenario)
+        if reference.exists():
+            return sort_flows(df, reference, stage)
+        n_tied = int(df["start_time"].duplicated(keep=False).sum())
+        if n_tied:
+            logger.info(
+                f"[{self.dataset_name}/{self.scenario}] {n_tied} flows share their start time and "
+                f"there is no tie-order reference: they keep their input order ({stage} stage)"
+            )
+        return sort_flows(df)
+
+    def _compute_behavioral_features(self):
+        logger.info(f"[{self.dataset_name}] Computing behavioral features (one-off, slow)")
+        df_behavioral = compute_behavioral_features(
+            self.load_labeled_flows(), sort_flows=lambda df: self._sort_flows(df, "behavioral")
+        )
+        replace_atomically(self.behavioral_path, lambda tmp: df_behavioral.to_csv(tmp, index=False))
+        logger.info(f"[{self.dataset_name}] Saved {self.behavioral_path}")
 
     def load_behavioral_features(self) -> pd.DataFrame:
-        """Load behavioral features CSV file."""
-        behavioral_path = self.feature_path / "all_flows_behavioral.csv"
-        if not behavioral_path.exists():
-            logger.info(f"Behavioral features not found in {behavioral_path}, computing them now.")
-            self._compute_behavioral_features()
-        return pd.read_csv(behavioral_path)
-    
-    def _compute_windowed_features(self) -> dict[str, Any]:
-        """Compute windowed features for sequence modeling."""
-        logger.info(f"Computing windowed features with window_size={self.window_size}")
-        behavioural_flows = self.load_behavioral_features()
-        df = sort_by_time(behavioural_flows)
-        print(f"[+] Loaded {len(df)} rows from {self.feature_path / "all_flows_behavioral.csv"}")
-        print(f"[+] Columns in dataset: {list(df.columns)}")
+        """Behavioral flows, sorted by start_time exactly as the original windowing step."""
+        df = self._sort_flows(pd.read_csv(self.behavioral_path), "windows")
         df["orig_index"] = df.index
+        return df
 
-        y_phases = df["phase"]
+    def _compute_flow_meta(self):
+        """Per-flow label and logic features (the attributes used by the symbolic rules)."""
+        self.processed_path.mkdir(parents=True, exist_ok=True)
+        df = self.load_behavioral_features()
+        columns = ["phase"] + [c for c in LOGIC_FEATURES if c in df.columns and c != "phase"]
+        for extra in ("end_time", "start_time_dt", "end_time_dt"):
+            if extra in df.columns and extra not in columns:
+                columns.append(extra)
+        replace_atomically(self.meta_path, lambda tmp: df[columns].to_pickle(tmp))
+        logger.info(f"[{self.dataset_name}] Saved per-flow metadata to {self.meta_path}")
 
-        # --- Process Features ---
-        features_unprocessed, numeric_cols, categorical_cols = filter_features(df, ALL_FEATURES)
-
-        if self._transform_pipeline is not None:
-            features_processed = self._transform_pipeline.transform(features_unprocessed)
-        else:   
-            features_processed, pipeline = process_features(
-                X=features_unprocessed,
-                numeric_cols=numeric_cols,
-                categorical_cols=categorical_cols
+    def _transform_flows(self, df: pd.DataFrame, pipeline=None):
+        """Network input features of every flow: MinMax (numeric) + one-hot (categorical)."""
+        feature_list = FEATURE_GROUPS.features(self.feature_group)
+        unprocessed, numeric_cols, categorical_cols = filter_features(df, feature_list)
+        if pipeline is None:
+            processed, pipeline = process_features(
+                X=unprocessed, numeric_cols=numeric_cols, categorical_cols=categorical_cols
             )
-            self._transform_pipeline = pipeline  # Save the pipeline for future use
+        else:
+            processed = pipeline.transform(unprocessed)
+        if hasattr(processed, "toarray"):
+            processed = processed.toarray()
+        # The original loader cast every window to float32 before training; casting the
+        # per-flow matrix once gives bit-identical windows.
+        return np.asarray(processed, dtype=np.float32), pipeline
 
-        if hasattr(features_processed, "toarray"):
-            features_processed = features_processed.toarray()
-
-        windows = build_sequences(
-            df,
-            X=features_processed,
-            y=y_phases.values,
-            window_size=self.window_size,
-            dpl_features=ALL_FEATURES
-        )
-
-        logger.info(f"Windowed features computed with window_size={self.window_size}, windows example: {windows[10]}, features_processed shape: {features_processed.shape}")
-
-        windowed_feature_object = {'features_processed': features_processed, 'windows': windows}
-        storing_path = self.feature_path / f"windowed_features.pkl"
-        with open(storing_path, 'wb') as f:
-            pickle.dump(windowed_feature_object, f)
-        logger.info(f"Saved windowed features to {storing_path}")
-
-    def _load_windowed_features(self) -> dict[str, Any]:
-        """Load windowed features from pickle file."""
-        storing_path = self.feature_path / f"windowed_features.pkl"
-        if not storing_path.exists():
-            raise FileNotFoundError(f"Windowed features not found: {storing_path}")
-        with open(storing_path, 'rb') as f:
-            windowed_feature_object = pickle.load(f)
-        logger.info(f"Loaded windowed features from {storing_path}")
-        return windowed_feature_object
+    def _compute_flow_features(self):
+        logger.info(f"[{self.dataset_name}] Computing '{self.feature_group}' flow features")
+        self.feature_path.mkdir(parents=True, exist_ok=True)
+        features, pipeline = self._transform_flows(self.load_behavioral_features())
+        # features.npy, whose presence marks the stage done, last
+        replace_atomically(self.feature_path / "transform.joblib", lambda tmp: joblib.dump(pipeline, tmp))
+        names = [str(n) for n in pipeline.named_steps["transform"].get_feature_names_out()]
+        write_text_atomically(self.feature_path / "feature_names.json", json.dumps(names, indent=2))
+        replace_atomically(self.feature_path / "features.npy", lambda tmp: np.save(tmp, features))
+        logger.info(f"[{self.dataset_name}] Saved features {features.shape} to {self.feature_path}")
 
     @property
     def transform_pipeline(self):
-        """Return the feature processing pipeline."""
+        """The fitted feature pipeline (to transform another scenario with the same scaling)."""
         if self._transform_pipeline is None:
-            raise ValueError("Transform pipeline has not been computed yet.")
+            self._transform_pipeline = joblib.load(self.feature_path / "transform.joblib")
         return self._transform_pipeline
 
-
-    def _build_features(self):
-        logger.info(f"[{self.dataset_name}] Engineering features for {self.scenario}")
-        # Compute windowed sequences
-        self._compute_windowed_features()
-        self._split_and_save_data()
-
+    # ------------------------------------------------------------------
+    # Windows and split
+    # ------------------------------------------------------------------
 
     def _split_and_save_data(self):
-        # --- Split Data ---
-        windowed_data = self._load_windowed_features()
-        windows = windowed_data['windows']
-        features_processed = windowed_data['features_processed']
+        """Stratified split of the window indices, as temporal_split_windows."""
+        phases = pd.read_pickle(self.meta_path)["phase"].to_numpy()
+        n_windows = len(phases) - self.window_size + 1
+        if n_windows <= 0:
+            raise ValueError(f"Not enough flows ({len(phases)}) for window size {self.window_size}")
+        window_starts = np.arange(n_windows)
+        window_labels = phases[window_starts + self.window_size - 1]
 
-        logger.info(f"fNN feature shape: {features_processed.shape}")
-        logger.info(f"Window X shape: {windows[0]['X'].shape}")
+        train_t, test_t = train_test_split(
+            window_starts,
+            train_size=self.split_ratio,
+            stratify=window_labels,
+            shuffle=True,
+            random_state=self.seed,
+        )
+        train_t, test_t = np.sort(train_t), np.sort(test_t)
 
-        train_windows, test_windows = temporal_split_windows(windows=windows, train_ratio=self.split_ratio, seed=self.seed)
-        train_data = pack_windows(train_windows)
-        test_data  = pack_windows(test_windows)
+        all_phases = set(window_labels.tolist())
+        check_phase_coverage(window_labels[train_t], "Train set", expected_phases=all_phases)
+        check_phase_coverage(window_labels[test_t], "Test set", expected_phases=all_phases)
 
-        phases = set(train_data["y"]) | set(test_data["y"])
-        logger.info(f"Phases in dataset: {sorted(phases)}")
-        check_phase_coverage(train_data["y"], "Train set", expected_phases=phases)
-        check_phase_coverage(test_data["y"], "Test set", expected_phases=phases)
-        
-        # --- Save Processed Data ---
-        for key, values in train_data.items():
-            np.save(self.numpy_path / f"{key}_train_{self.split_ratio}.npy", values)
-        for key, values in test_data.items():
-            np.save(self.numpy_path / f"{key}_test_{self.split_ratio}.npy", values)
+        self.split_path.parent.mkdir(parents=True, exist_ok=True)
+        replace_atomically(self.split_path, lambda tmp: np.savez(tmp, train_t=train_t, test_t=test_t))
+        logger.info(f"[{self.dataset_name}] Saved split to {self.split_path}")
 
-        logger.info(f"[✓] Saved processed data to {self.numpy_path}")
-    
-    
     def _load_data(self):
-        """Load processed data (windowed features) for the specified split."""
-        logger.info(f"[{self.dataset_name}] Loading {self.split} split data")
-        
-        # Load main data
-        X_path = self.numpy_path / f"X_{self.split}_{self.split_ratio}.npy"
-        y_path = self.numpy_path / f"y_{self.split}_{self.split_ratio}.npy"
-        
-        if not X_path.exists() or not y_path.exists():
-            raise FileNotFoundError(
-                f"[{self.dataset_name}] Processed windowed data not found for split '{self.split}'.\n"
-                f"Expected:\n"
-                f"  {X_path}\n"
-                f"  {y_path}\n"
-                f"Pipeline may have failed during execution. Check logs above for errors."
-            )
-        
-        self.X = np.load(X_path, allow_pickle=True)
-        self.labels = np.load(y_path, allow_pickle=True)
-        to_load_logic_features = self.define_features()
-        print(f"[{self.dataset_name}] Loading additional logic features: {to_load_logic_features}")
+        """Load the flow features, the window starts of this split, labels and logic features."""
+        if self._transform_pipeline is not None:
+            features, _ = self._transform_flows(self.load_behavioral_features(), self._transform_pipeline)
+        else:
+            features = np.load(self.feature_path / "features.npy")
+        meta = pd.read_pickle(self.meta_path)
+        t = np.load(self.split_path)[f"{self.split}_t"]
 
-        self.logic_features = {
-                key: np.load(self.numpy_path / f"{key}_{self.split}_{self.split_ratio}.npy", allow_pickle=True) for key in to_load_logic_features
-        }
-        
-        logger.info(f"[{self.dataset_name}] Loaded {len(self)} samples for split: {self.split}")
-        logger.info(f"[{self.dataset_name}] Feature shape: {self.X.shape}, Labels shape: {self.labels.shape}, unique labels: {set(self.labels)}")
-    
+        self.flow_features = features                      # [n_flows, F] float32
+        self.t = t                                         # window start indices
+        self.flow_idx = t + self.window_size - 1           # index of the last flow of each window
+        self.labels = meta["phase"].to_numpy()[self.flow_idx]
+        self.logic_features = {c: meta[c].to_numpy()[self.flow_idx] for c in meta.columns}
+
+        logger.info(
+            f"[{self.dataset_name}/{self.scenario}] {self.split}: {len(self)} windows of "
+            f"{self.window_size} x {self.num_features} features, classes {sorted(set(self.labels.tolist()))}"
+        )
+
+    @property
+    def num_features(self) -> int:
+        return int(self.flow_features.shape[1])
+
     def __len__(self) -> int:
-        """Return dataset length."""
-        return len(self.labels)
-    
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Get item from dataset.
-        
-        Returns:
-            Tuple of (features, label)
-        """
-        x = self.X[idx]
-        y = self.labels[idx]
+        return len(self.t)
+
+    def window(self, idx: int) -> np.ndarray:
+        start = int(self.t[idx])
+        return self.flow_features[start : start + self.window_size]
+
+    def materialize_windows(self, indices=None) -> np.ndarray:
+        """Windows as one [n, w, F] array (the original X_<split>.npy layout). Memory heavy."""
+        starts = self.t if indices is None else self.t[indices]
+        return self.flow_features[starts[:, None] + np.arange(self.window_size)]
+
+    def __getitem__(self, idx: int):
+        if self.data_mode == "deeplog":
+            return (
+                torch.as_tensor(self.window(idx)),
+                self.phases_tensor[idx].float(),
+                torch.as_tensor(self.labels[idx], dtype=torch.long),
+            )
         if self.data_mode == "torch":
-            return x, y
-        elif self.data_mode == "deepproblog":
-            return x, y
-        elif self.data_mode == "deeplog":
-            phases_tensor = self.phases_tensor[idx]
-            return torch.tensor(x, dtype=torch.float32), torch.tensor(phases_tensor, dtype=torch.float32), torch.tensor(y, dtype=torch.long)
-    
+            start = int(self.t[idx])
+            return self.features[start : start + self.window_size], self.labels[idx]
+        return self.window(idx), self.labels[idx]
+
+    # ------------------------------------------------------------------
+    # Output formats
+    # ------------------------------------------------------------------
 
     def _to_torch(self):
-        """Convert dataset to PyTorch tensors."""
-        self.X = self._to_dense_tensor(self.X)
-        self.labels = torch.tensor(self.labels, dtype=torch.long)
-
-
-    @staticmethod
-    def _to_dense_tensor(X):
-        dense = [
-            w.toarray() if sp.issparse(w) else np.asarray(w, dtype=np.float32)
-            for w in X
-        ]
-        return torch.tensor(np.stack(dense), dtype=torch.float32)
+        self.features = torch.from_numpy(self.flow_features)
+        self.labels = torch.as_tensor(self.labels, dtype=torch.long)
 
     def _to_deeplog(self):
-        self._to_deepproblog()  # DeepLog uses the same logic as DeepProbLog but a different formatting.
-        phases_flags = []
-        for i in range(len(self)):
-            data = self.data[i]
-            flags = data['flags']
-            phases_flags.append(list(flags.values()))
-        self.phases_tensor = torch.tensor(phases_flags, dtype=torch.long)
-        self.phases_tensor = torch.sum(self.phases_tensor, dim=1)  # Sum across flags to get phase representation
-        # print(f"self.data[0]: {self.data[0]}, phases_tensor[0]: {self.phases_tensor[0]}")
-        # print(f"self.data[1000]: {self.data[1000]}, phases_tensor[1000]: {self.phases_tensor[1000]}")
-        # print(f"self.data[12736]: {self.data[12736]}, phases_tensor[12736]: {self.phases_tensor[12736]}")
-        unique_labels = set(self.labels.tolist())
-        print(f"\nUnique labels in dataset: {unique_labels}\n")
-
-
-
+        # TODO(step 2): replace with the DeepLog representation (flags + flow attributes as tensors).
+        self._to_deepproblog()
+        flags = [list(d["flags"].values()) for d in self.data]
+        self.phases_tensor = torch.tensor(flags, dtype=torch.long).sum(dim=1)
 
     @abstractmethod
     def _to_deepproblog(self):
-        """Convert dataset to DeepProbLog compatible format."""
-        pass
+        """Build the per-window symbolic data (phase flags from the attack history)."""
 
     @abstractmethod
-    def to_query(self):
-        """Convert dataset to DeepProbLog query format."""
-        pass
+    def to_query(self, i):
+        """DeepProbLog query of window i."""
 
 
-__all__ = [
-    "AttackDataset",
-]
+__all__ = ["AttackDataset"]

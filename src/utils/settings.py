@@ -1,31 +1,42 @@
 import argparse
 from pathlib import Path
 
-import torch
-from .variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER, DEFAULT_PRETRAINED_FOLDER, DEFAULT_LOG_FOLDER, DEFAULT_MODELS_FOLDER, DEFAULT_METRICS_FOLDER, DEFAULT_OUT_FOLDER, DEFAULT_PLOTS_FOLDER
+from src.models import ALLOWED_MODELS
+from .variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER
 
 
-def get_arguments():
-    parser = argparse.ArgumentParser()
+# Main-table configuration of the paper (window sizes selected by the ablation study)
+DEFAULT_SCENARIO = {"ait": "santos", "darpa": "s1_inside"}
+DEFAULT_WINDOW = {"ait": 100, "darpa": 10}
+
+
+def get_arguments(argv=None):
+    parser = argparse.ArgumentParser(description="Train and test one model on one dataset scenario.")
+    # Data
     parser.add_argument("--data_dir", type=Path, default=DEFAULT_DATASETS_FOLDER)
-    parser.add_argument("--experiment_dir", type=Path, default=DEFAULT_EXPERIMENTS_FOLDER)
-    parser.add_argument("--pretrained_dir", type=Path, default=DEFAULT_PRETRAINED_FOLDER)
-    parser.add_argument("--dataset", type=str, default="darpa", choices=["ait", "darpa"])
-    parser.add_argument("--scenario", type=str, default="s1_dmz", choices=["fox", "santos"])
-    parser.add_argument("--model", type=str, default="lstm_single",
-                        choices=["deeplog_temporal", "deeplog_context", "deeplog_full",
-                                 "lstm_single", "lstm_ensemble"])
-    # parser.add_argument("--logic", type=str, default="temporal", choices=["temporal", "temporal_plus_logic", "only_logic"])
-    # parser.add_argument("--logic_file", type=str, default="darpa")
-    parser.add_argument("--feature_group", type=str, default="aug")
-    parser.add_argument("--num_networks", type=int, default=1)
-    parser.add_argument("--subset", type=str, default="full")
-    parser.add_argument("--window_size", type=int, default=10)
-    parser.add_argument("--pretrained", action="store_true")
+    parser.add_argument("--dataset", type=str, default="ait", choices=["ait", "darpa"])
+    parser.add_argument("--scenario", type=str, default=None, help="default: santos (ait), s1_inside (darpa)")
+    parser.add_argument("--window_size", type=int, default=None, help="default: 100 (ait), 10 (darpa)")
+    parser.add_argument("--feature_group", type=str, default="base", choices=["flowonly", "base", "portaware"])
+    parser.add_argument("--split_ratio", type=float, default=0.7)
+    parser.add_argument("--split_seed", type=int, default=123, help="seed of the train/test split")
+    # Model and training
+    parser.add_argument("--model", type=str, default="lstm_multiclass", choices=list(ALLOWED_MODELS))
     parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--eval_batch_size", type=int, default=1024,
+                        help="batch size of the test predictions; it does not change them, only the memory "
+                             "(AIT ensemble on MPS: 1.45 GB with 1024, 2.9 GB with 4096, at the same speed)")
     parser.add_argument("--learning_rate", type=float, default=1e-3)
     parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--seed", type=int, default=123)
-    parser.add_argument("--device", type=str, default="mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
-    args = parser.parse_args()
+    parser.add_argument("--seed", type=int, default=123, help="seed of model init and sampling")
+    parser.add_argument("--device", type=str, default="auto", help="auto (cuda > mps > cpu), cuda, mps or cpu")
+    parser.add_argument("--num_threads", type=int, default=None, help="CPU threads used by torch")
+    # Outputs
+    parser.add_argument("--experiment_dir", type=Path, default=DEFAULT_EXPERIMENTS_FOLDER)
+    parser.add_argument("--study", type=str, default="main_table")
+    parser.add_argument("--overwrite", action="store_true", help="discard a checkpoint of this run and train from scratch")
+    args = parser.parse_args(argv)
+
+    args.scenario = args.scenario or DEFAULT_SCENARIO[args.dataset]
+    args.window_size = args.window_size or DEFAULT_WINDOW[args.dataset]
     return args

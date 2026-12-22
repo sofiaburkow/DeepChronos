@@ -1,3 +1,4 @@
+import os
 import sys
 import pathlib
 
@@ -8,7 +9,7 @@ PATH_REPO = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.append(str(PATH_REPO))
 DEFAULT_LOG_FOLDER = PATH_REPO.joinpath('logs')
 DEFAULT_MODELS_FOLDER = PATH_REPO.joinpath('ckpts')
-DEFAULT_DATASETS_FOLDER = PATH_REPO.joinpath('datas')
+DEFAULT_DATASETS_FOLDER = pathlib.Path(os.environ.get('DEEPCHRONOS_DATA_DIR', PATH_REPO.joinpath('data')))
 DEFAULT_EXPERIMENTS_FOLDER = PATH_REPO.joinpath('experiments')
 DEFAULT_PRETRAINED_FOLDER = PATH_REPO.joinpath('pretrained')
 DEFAULT_METRICS_FOLDER = PATH_REPO.joinpath('metrics')

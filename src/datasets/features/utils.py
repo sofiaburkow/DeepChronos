@@ -5,16 +5,6 @@ from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
 
-def sort_by_time(df):
-    """
-    Sort dataframe by start_time.
-    """
-    df = df.copy()
-    df = df.sort_values("start_time").reset_index(drop=True)
-    
-    return df
-
-
 def filter_features(df, feature_list):
     """
     Filter dataframe on the given feature list.

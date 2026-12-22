@@ -1,26 +1,23 @@
+"""
+Model registry. Imports are lazy so that each model family only needs its own dependencies
+(e.g. the LSTM baselines do not need DeepLog or DeepProbLog installed).
+"""
+
 import torch.nn as nn
 
-from .deeplog import import_deeplog
-from .neural import import_lstm
-from .deepproblog import import_deepproblog
+
+NEURAL_MODELS = ("lstm_multiclass", "lstm_ensemble")
+DEEPLOG_MODELS = ("deeplog_temporal",)  # TODO(step 2): DeepChronos models on DeepLog
+ALLOWED_MODELS = NEURAL_MODELS + DEEPLOG_MODELS
 
 
-ALLOWED_MODELS = ["deeplog_temporal", "lstm_single", "lstm_ensemble", "deepproblog_temporal"]
+def import_model(model: str, input_dim: int, num_classes: int, dataset: str = None, scenario: str = None) -> nn.Module:
+    if model not in ALLOWED_MODELS:
+        raise ValueError(f"Model {model!r} not recognized, expected one of {ALLOWED_MODELS}")
+    if model in NEURAL_MODELS:
+        from .neural import build_lstm
 
-def import_model(dataset: str = "ait", scenario: str = "fox", model: str = "deeplog_temporal") -> nn.Module:
-    assert type(model) is str, "model parameter should be a string in the import_model method!"
-    assert model in ALLOWED_MODELS, f"Model not recognized! It should be in {ALLOWED_MODELS}"
-    if 'deeplog' in model:
-        return import_deeplog(dataset=dataset,
-                              scenario=scenario,
-                              logic=model.split("_")[-1])
-    elif 'lstm' in model:
-        return import_lstm(dataset=dataset,
-                           scenario=scenario,
-                           mode=model.split("_")[-1])
-    elif 'deepproblog' in model:
-        return import_deepproblog(dataset=dataset,
-                                scenario=scenario,
-                                mode=model.split("_")[-1])
-    else:
-        raise ValueError(f"Something went wrong with model import!")
+        return build_lstm(mode=model.split("_", 1)[1], input_dim=input_dim, num_classes=num_classes)
+    from .deeplog import import_deeplog
+
+    return import_deeplog(dataset=dataset, scenario=scenario, logic=model.split("_", 1)[1])

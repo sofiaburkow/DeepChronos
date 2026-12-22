@@ -1,58 +1,89 @@
 """
-DARPA 2000 LLDOS 1.0 dataset implementation.
+AIT Log Data Set V2 (AIT-LDS V2) implementation.
 
-This dataset includes two scenarios:
-- s1_inside: Inside network traffic
-- s1_dmz: DMZ network traffic
+Each scenario (e.g. santos, fox) provides pcaps per sensor host and labeled netflows.
+Processing reproduces the original pipeline: one pcap per sensor host (captures concatenated
+in first-packet order, see preprocess/mergecap.py), src/flow_processing (Zeek, CSV, labels)
+followed by notebooks/data_processing/ait.ipynb (trim to the simulation period, remove
+duplicates, map labels to attack phases).
 
-Download: Available from official DARPA repositories
+Flows with equal start times are ordered as in the original data when a reference is available
+for the scenario (santos), on any machine; see preprocess/legacy_order.py.
+
+Download: https://zenodo.org/records/5789064 (pcaps) and https://zenodo.org/records/6610489 (netflows).
+To reuse local copies, place (or symlink) any of these in <data_root>/ait/<scenario>/raw/:
+    <scenario>.zip, <scenario>_netflows.zip, or the extracted <scenario>/ directory.
 """
 
-from collections import defaultdict
-import os
-import logging
 import shutil
 import subprocess
-import tempfile
+from collections import defaultdict
 from pathlib import Path
-from typing import Optional
-import pandas as pd
+
 import numpy as np
+import pandas as pd
 
-from deepproblog.query import Query
-from problog.logic import Term, Constant
-
-from src.datasets.base import (
-    AttackDataset,
-    logger,
-)
-
-from src.datasets.preprocess.mergecap import convert_and_copy_pcap_files
+from src.datasets.base import AttackDataset, logger
+from src.datasets.preprocess.label_flows import label_ait_flows
+from src.datasets.preprocess.mergecap import assemble_host_pcaps, assembly_is_current
 from src.datasets.preprocess.pcap_to_zeek import process_ait
 from src.datasets.preprocess.zeek_conn_to_csv import zeek_to_csv_ait
-from src.datasets.preprocess.label_flows import label_ait_flows
+from src.utils.locks import replace_atomically
+
+
+# Mapping of AIT netflow labels to the attack phases of the paper (from ait.ipynb).
+EXFIL_LABELS = ["data exfiltration"]
+RECON_LABELS = ["dns_brute_force_start", "host_discover_local", "host_discover_dmz", "service_scan", "wpscan", "dirb_scan"]
+EXPLOIT_LABELS = [
+    "upload_rce_shell", "check_user_id", "check_netstat_t", "read_resolv", "check_network_config",
+    "check_ps_a", "check_release", "read_group", "read_passwd", "check_date", "list_web_dir",
+    "check_wp_config", "dump_wp_users", "read_profile",
+]
+CRACKING_LABELS = ["online_cracking"]
+
+
+def label_phase(label: str) -> int:
+    """Attack phase of an AIT label: 1 exfiltration, 2 recon, 3 exploit, 4 cracking, 0 benign."""
+    if label in EXFIL_LABELS:
+        return 1
+    if label in RECON_LABELS:
+        return 2
+    if label in EXPLOIT_LABELS:
+        return 3
+    if label in CRACKING_LABELS:
+        return 4
+    return 0
+
+
+def _fetch(url: str, destination: Path):
+    logger.info(f"Downloading {url} -> {destination}")
+    replace_atomically(
+        destination, lambda tmp: subprocess.run(["curl", "-L", "--fail", "--retry", "3", "-o", str(tmp), url], check=True)
+    )
+
+
+def _unzip(archive: Path, destination: Path):
+    """Extract into a temporary folder, renamed to destination once complete."""
+    logger.info(f"Extracting {archive} -> {destination} (this may take a while)")
+
+    def extract(tmp: Path):
+        tmp.mkdir(parents=True)
+        subprocess.run(["unzip", "-o", "-q", str(archive), "-d", str(tmp)], check=True)
+
+    replace_atomically(destination, extract)
 
 
 class AITDataset(AttackDataset):
-    """
-   AITv2 dataset.
-    Handles raw PCAP processing, flow extraction, and feature engineering.
-    
-    Can be wrapped for specific use cases:
-        LSTM:  lstm_ds = LSTMWrapper(AITDataset(...))
-        DeepProbLog: dpl_ds = DeepProbLogWrapper(AITDataset(...))
-    
-    Or use factory functions for convenience:
-        lstm_ds = AITLSTMDataset(...)
-        dpl_ds = AITDeepProbLogDataset(...)
-    """
-    
+    """AIT-LDS V2: 4 attack phases (exfiltration, recon, exploit, cracking)."""
+
     dataset_name = "ait"
     data_folder = "ait"
     num_attack_phases = 4
-    
-    # AIT datasets are typically available from:
-    # https://zenodo.org/records/5789064
+
+    # 2: captures concatenated in first-packet order, stable sorts with the tie reference
+    # 3: behavioral features computed in the original order of equal-time flows, Zeek with -D
+    PIPELINE_VERSION = 3
+
     download_urls = {'fox': {
                                 'full_zip': 'https://zenodo.org/records/5789064/files/fox.zip',
                                 'netflows': 'https://zenodo.org/records/6610489/files/fox_netflows.zip',
@@ -92,6 +123,7 @@ class AITDataset(AttackDataset):
     sensor_hosts = ["cloud_share", "inet-firewall", "internal_share", "intranet_server", "mail", "vpn", "webserver", "attacker_0"]
     netflow_files = ["tcp_complete.csv", "tcp_nocomplete.csv", "udp_complete.csv"]
 
+    # Simulation and attack periods per scenario (from ait.ipynb)
     times = {
         "fox": {
             "sim_start": pd.Timestamp("2022-01-15 00:00"),
@@ -142,276 +174,133 @@ class AITDataset(AttackDataset):
             "attack_end": pd.Timestamp("2022-02-07 11:49"),
         },
     }
-    
+
     def __init__(self, *args, **kwargs):
-        if kwargs.get('scenario') not in self.VALID_SCENARIOS:
-            raise ValueError(
-                f"Invalid scenario: {kwargs.get('scenario')}. "
-                f"Must be one of {self.VALID_SCENARIOS}"
-            )
+        scenario = kwargs.get("scenario", args[0] if args else None)
+        if scenario not in self.VALID_SCENARIOS:
+            raise ValueError(f"Invalid scenario: {scenario}. Must be one of {self.VALID_SCENARIOS}")
         super().__init__(*args, **kwargs)
-    
 
-    def _check_zipped_downloaded_dataset(self) -> bool:
-        zipped_file_full = self.raw_path / f"{self.scenario}.zip"
-        zipped_file_netflows = self.raw_path / f"{self.scenario}_netflows.zip"
-        if zipped_file_full.exists() and zipped_file_netflows.exists():
-            logger.info(f"Found AIT dataset archives: {zipped_file_full} and {zipped_file_netflows}")
-            return True
-        return False
+    # ------------------------------------------------------------------
+    # Raw data
+    # ------------------------------------------------------------------
 
+    @property
+    def pcap_dir(self) -> Path:
+        return self.raw_path / "pcaps"
 
-    def _download_dataset(self):
-        """
-        Download AIT dataset if not already present.
-        Note: AIT datasets are often large and may require manual download.
-        """
-        urls = self.download_urls.get(self.scenario)
-        if not urls:
-            raise ValueError(f"No download URLs for scenario {self.scenario}")
+    @property
+    def netflows_dir(self) -> Path:
+        return self.raw_path / "netflows"
 
-        if self._check_zipped_downloaded_dataset():
-            logger.info(f"AIT dataset already downloaded as archive, skipping download, but extracting it")
-            self._extract_dataset()
-            self._cleanup_downloaded_dataset()
-            return
-        else:
-            # Use wget or curl to download the dataset
-            logger.info(f"Downloading AIT full dataset from {urls['full_zip']} to {self.raw_path}")
-            try:
-                subprocess.run(["curl", "-o", f"{self.scenario}.zip", urls['full_zip']], cwd=str(self.raw_path), check=True)
-                logger.info(f"Downloaded AIT dataset to {self.raw_path}")
-            except subprocess.CalledProcessError as e:
-                logger.error(f"Failed to download AIT dataset: {e}")
-                raise RuntimeError(f"Failed to download AIT dataset: {e}")
-            logger.info(f"Downloading AIT netflows dataset from {urls['netflows']} to {self.raw_path}")
-            try:
-                subprocess.run(["curl", "-o", f"{self.scenario}_netflows.zip", urls['netflows']], cwd=str(self.raw_path), check=True)
-                logger.info(f"Downloaded AIT netflows dataset to {self.raw_path}")
-            except subprocess.CalledProcessError as e:
-                logger.error(f"Failed to download AIT netflows dataset: {e}")
-                raise RuntimeError(f"Failed to download AIT netflows dataset: {e}")
-            self._extract_dataset()
-            self._cleanup_downloaded_dataset()
-            
+    def _pcaps_present(self) -> bool:
+        """One pcap per sensor host, assembled by the current version of preprocess/mergecap.py."""
+        return assembly_is_current(self.pcap_dir, self.sensor_hosts)
 
-    def _extract_dataset(self):
-        # Unzip the downloaded tar.gz file
-        logger.info(f"Extracting AIT full dataset to {self.raw_path}. This may take a while...")
-        try:
-            subprocess.run(["unzip", "-o", "-q", f"{self.scenario}.zip", "-d", f"{self.scenario}"], check=True, cwd=str(self.raw_path))
-            logger.info(f"Extracted AIT full dataset to {self.raw_path}.")
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Failed to extract AIT dataset: {e}")
-            raise RuntimeError(f"Failed to extract AIT dataset: {e}")
-        logger.info(f"Extracting AIT netflows dataset to {self.raw_path}.")
-        try:
-            subprocess.run(["unzip", "-o", "-q", f"{self.scenario}_netflows.zip", "-d", "netflows"], check=True, cwd=str(self.raw_path))
-            logger.info(f"Extracted AIT netflows dataset to {self.raw_path}.")
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Failed to extract AIT netflows dataset: {e}")
-            raise RuntimeError(f"Failed to extract AIT netflows dataset: {e}")
-
-
-    def _cleanup_downloaded_dataset(self):
-        # Move the extracted files to the expected raw_path structure
-        input_dir = self.raw_path / self.scenario
-        output_dir = self.raw_path / "pcaps"
-        os.makedirs(output_dir, exist_ok=True)
-        convert_and_copy_pcap_files(input_dir=input_dir, output_dir=output_dir)
-        # Delete the original .zip file and extracted directory
-        os.remove(str(self.raw_path / f"{self.scenario}.zip"))
-        os.remove(str(self.raw_path / f"{self.scenario}_netflows.zip"))
-        shutil.rmtree(str(input_dir), ignore_errors=True)
-
+    def _netflows_present(self) -> bool:
+        return all((self.netflows_dir / name).exists() for name in self.netflow_files)
 
     def _validate_raw_data(self) -> bool:
-        """Check if AIT raw PCAP and netflow files exist."""
-        to_be_found_pcap_files = [self.raw_path / "pcaps" / f"log_{host}.pcap" for host in self.sensor_hosts]
-        found_pcap_files = list((self.raw_path / "pcaps").glob("log_*.pcap"))
-        if not set(found_pcap_files) == set(to_be_found_pcap_files):
-            logger.warning(f"Expected AIT pcap files: {to_be_found_pcap_files}, but found: {found_pcap_files}")
-            return False
-        to_be_found_netflow_files = [self.raw_path / "netflows" / netflow for netflow in self.netflow_files]
-        found_netflow_files = list((self.raw_path / "netflows").glob("*.csv"))
-        if not set(found_netflow_files) == set(to_be_found_netflow_files):
-            logger.warning(f"Expected AIT netflow files: {to_be_found_netflow_files}, but found: {found_netflow_files}")
-            return False
-        logger.info(f"Found {len(found_pcap_files)} AIT pcap files and {len(found_netflow_files)} AIT netflow files in {self.raw_path}")
-        return True
-    
+        ok = self._pcaps_present() and self._netflows_present()
+        if not ok:
+            logger.info(f"[ait] Raw pcaps/netflows incomplete in {self.raw_path}")
+        return ok
+
+    def _extracted_root(self):
+        """Directory of the extracted full dataset (the one containing gather/), if any."""
+        for candidate in (self.raw_path / self.scenario, self.raw_path / self.scenario / self.scenario):
+            if (candidate / "gather").is_dir():
+                return candidate
+        return None
+
+    def _download_dataset(self):
+        """Obtain pcaps and netflows, reusing local archives / extracted data when present."""
+        urls = self.download_urls[self.scenario]
+        self.raw_path.mkdir(parents=True, exist_ok=True)
+
+        if not self._netflows_present():
+            archive = self.raw_path / f"{self.scenario}_netflows.zip"
+            if not archive.exists():
+                _fetch(urls["netflows"], archive)
+            _unzip(archive, self.netflows_dir)
+
+        if not self._pcaps_present():
+            root = self._extracted_root()
+            if root is None:
+                archive = self.raw_path / f"{self.scenario}.zip"
+                if not archive.exists():
+                    _fetch(urls["full_zip"], archive)
+                _unzip(archive, self.raw_path / self.scenario)
+                root = self._extracted_root()
+                if root is None:
+                    raise RuntimeError(f"No gather/ directory found after extracting {archive}")
+            # One pcap per sensor host: its captures concatenated in first-packet order
+            self.pcap_dir.mkdir(parents=True, exist_ok=True)
+            assemble_host_pcaps(input_dir=root, output_dir=self.pcap_dir, hosts=self.sensor_hosts)
+
+    # ------------------------------------------------------------------
+    # Preprocessing: pcaps -> labeled flows
+    # ------------------------------------------------------------------
+
     def _run_preprocessing(self):
-        """
-        Run Zeek processing on PCAP files to extract flow records.
-        
-        Steps:
-        1. Convert PCAP files to Zeek conn.log using pcap_to_zeek
-        2. Convert conn.log to CSV using zeek_conn_to_csv
-        3. Label flows using attack metadata with label_flows
-        """
-        logger.info(f"[{self.dataset_name}] Preprocessing {self.scenario}")
-        
-        # Step 1: PCAP to Zeek
-        self._run_pcap_to_zeek()
-        
-        # Step 2: Zeek logs to CSV
-        self._run_zeek_to_csv()
-        
-        # Step 3: Label flows
-        self._run_label_flows()
+        labeled_dir = self.interim_path / "labeled"
+        labeled_dir.mkdir(parents=True, exist_ok=True)
 
-        # Step 4: Clean up intermediate files
-        self._clean_up_intermediate_files()
-        
-    
-    def _run_pcap_to_zeek(self):
-        """Convert PCAP files to Zeek conn.log files."""
-        to_be_found_zeek_logs = [self.zeek_dir / f"log_{host}_conn.log" for host in self.sensor_hosts]
-        found_zeek_logs = list(self.zeek_dir.glob("log_*_conn.log"))
-        if set(found_zeek_logs) == set(to_be_found_zeek_logs):
-            logger.info(f"Zeek logs already exist, skipping pcap_to_zeek")
-            return
-        
-        logger.info(f"Converting PCAP files to Zeek logs in {self.zeek_dir}")
-        process_ait((self.raw_path / "pcaps"), self.zeek_dir)
-    
-    def _run_zeek_to_csv(self):
-        """Convert Zeek conn.log to CSV format."""
-        to_be_found_csv_flows = [self.flows_dir / f"log_{host}_flows.csv" for host in self.sensor_hosts]
-        found_csv_flows = list(self.flows_dir.glob("log_*_flows.csv"))
-        if set(found_csv_flows) == set(to_be_found_csv_flows):
-            logger.info(f"CSV flows already exist, skipping zeek_conn_to_csv")
-            return        
-        logger.info(f"Converting Zeek logs to CSV in {self.flows_dir}")
-        zeek_to_csv_ait(
-            zeek_dir=self.zeek_dir,
+        # 1. pcap -> Zeek conn.log (one per sensor host)
+        expected_logs = [self.zeek_dir / f"log_{host}_conn.log" for host in self.sensor_hosts]
+        if not all(p.exists() for p in expected_logs):
+            logger.info(f"[ait] Running Zeek on {self.pcap_dir}")
+            process_ait(self.pcap_dir, self.zeek_dir)
+
+        # 2. conn.log -> CSV (<host>_flows.csv)
+        zeek_to_csv_ait(zeek_dir=self.zeek_dir, flows_dir=self.flows_dir, overwrite=False)
+
+        # 3. Match Zeek flows with the netflow labels
+        label_ait_flows(
             flows_dir=self.flows_dir,
-            overwrite=True
+            labels_dir=self.netflows_dir,
+            out_dir=labeled_dir,
+            overwrite=True,
+            sort_flows=lambda df: self._sort_flows(df, "labeled"),
+            sensor_hosts=self.sensor_hosts,
         )
-    
-    def _run_label_flows(self):
-        """Label flows with attack phase information."""
 
-        if (self.data_scenario_path / "all_flows_labeled.csv").exists():
-            logger.info(f"Labeled flows already exist, skipping label_flows")
-            return
-        
-        logger.info(f"Labeling flows in {self.data_scenario_path}")
-        label_ait_flows(flows_dir=self.flows_dir,
-                        labels_dir=self.raw_path / "netflows",
-                        out_dir=self.data_scenario_path,
-                        overwrite=False)
-        
-        trimmed_df = self._trim_flows_to_simulation_time()
-        trimmed_clean_df = self._remove_duplicates(trimmed_df)
-        labeled_df = self._label_flows_with_attack_phases(trimmed_clean_df)
+        # 4. Steps of notebooks/data_processing/ait.ipynb
+        df_sim = self._trim_flows_to_simulation_time(labeled_dir / "all_flows_labeled_unprocessed.csv")
+        sim_path = labeled_dir / "all_flows_labeled_sim.csv"
+        self._remove_duplicates(df_sim).to_csv(sim_path, index=False)
+        self._label_flows_with_attack_phases(sim_path)
 
-    def _trim_flows_to_simulation_time(self):
-        """Trim flows to the simulation time window."""
+    def _trim_flows_to_simulation_time(self, unprocessed_path: Path) -> pd.DataFrame:
         sim_start = self.times[self.scenario]["sim_start"]
         sim_end = self.times[self.scenario]["sim_end"]
-        labeled_flows_file = self.data_scenario_path / "all_flows_labeled_unprocessed.csv"
-        if not labeled_flows_file.exists():
-            raise FileNotFoundError(f"Labeled flows file {labeled_flows_file} does not exist.")
-        df_all_sensors = pd.read_csv(labeled_flows_file)
-        df_all_sensors["start_time_dt"] = pd.to_datetime(df_all_sensors["start_time"], unit="s")
-        df_all_sensors["end_time_dt"] = pd.to_datetime(df_all_sensors["end_time"], unit="s")
-        print(f"Full dataset time range: {df_all_sensors['start_time_dt'].min()} to {df_all_sensors['end_time_dt'].max()}")
-        print("Total flows in combined dataset:", len(df_all_sensors))
-        # Trim to simulation period
-        df_sim = df_all_sensors[(df_all_sensors["start_time_dt"] >= sim_start) & (df_all_sensors["end_time_dt"] <= sim_end)]
-        print(f"Simulation period: {sim_start} to {sim_end}")
-        print(f"Total flows in simulation period: {len(df_sim)}")
+        df = pd.read_csv(unprocessed_path)
+        df["start_time_dt"] = pd.to_datetime(df["start_time"], unit="s")
+        df["end_time_dt"] = pd.to_datetime(df["end_time"], unit="s")
+        df_sim = df[(df["start_time_dt"] >= sim_start) & (df["end_time_dt"] <= sim_end)]
+        logger.info(f"[ait] Trimmed to simulation period {sim_start} - {sim_end}: {len(df)} -> {len(df_sim)} flows")
         return df_sim
 
-    def _remove_duplicates(self, df):
-        df_netflows = pd.read_csv(self.raw_path / "netflows" / "all_netflows.csv")
-        df_netflows_labels_counts = df_netflows["label"].value_counts()
-        netflows_labels = df_netflows["label"].unique()
-        observed_labels = set()
-        observed_labels_counts = {}
-        for label in df["label"].unique():
-            observed_labels.add(label)
-            observed_labels_counts[label] = len(df[df["label"] == label])
-        logger.info(f"Unique labels observed across all sensors: {list(observed_labels)}")
-        missing_labels = [label for label in netflows_labels if label not in observed_labels]
-        logger.info(f"Labels in netflows but not observed: {missing_labels}")
-        df_sim_no_duplicates = df.drop_duplicates(subset=["flow_hash", "sensor_host"]).drop(columns=["flow_hash", "start_hash", "end_hash"])
-        logger.info(f"Removed duplicates: dataframe shape before {df.shape}, while new shape is {df_sim_no_duplicates.shape}.")
-        df_sim_no_duplicates.to_csv((self.data_scenario_path / "all_flows_labeled_sim.csv"), index=False)
-        # Labeling the flows with attack phases
-        return df_sim_no_duplicates
-
-    def _label_flows_with_attack_phases(self, df):
-        # From netflows labeling file:
-        benign_tcp_complete_labels = ["browsing/update", "benign_share", "mail", "monitoring", "HTTP(S) intra", "HTTP(S) DMZ", "SSH", "proxy", "HTTPS", "HTTP", "DNS", "update/command on unassigned port"]
-        benign_tcp_nocomplete_labels = ["broken flow - benign"]
-        benign_udp_labels = ["NTP", "bootp", "OpenVPN", "STUN VoIP", "NetBIOS", "QUIC", "mDNS", "mDNSv6", "GoogleDNS", "systemd-resolver (local)", "benign DNS", "benign DNS - attacker requesting updates"]
-
-        benign_labels = benign_tcp_complete_labels + benign_tcp_nocomplete_labels + benign_udp_labels + ["benign"]
-        # From netflows labeling file:
-
-        # foothold_labels = ["vpn_connect", "traceroute", "host_discover_local", "host_discover_dmz", "dns_brute_force_start", "service_scan", "wpscan", "dirb_scan", "upload_rce_shell", "host_recon_commands", "online_cracking", "run_cracking"]
-        # pwd_cracking_labels = ["Password cracking"]
-        # check_labels = ["check_df", "read_passwd", "check_id", "check_last", "read_resolv", "dump_wp_users", "check_who", "check_wp_config", "clear", "list_l", "check_netstat_l", "check_user_id", "check_uptime", "check_netstat_t", "read_group", "list_web_dir", "check_uname_r", "check_ps_a", "check_uname_a", "check_pwd", "check_network_config", "check_whoami", "list_home", "list_www", "check_meminfo", "check_netstat_nat", "check_date", "check_release", "read_profile"]
-
-        exfil = ['data exfiltration']
-        recon = ['dns_brute_force_start', 'host_discover_local', 'host_discover_dmz', 'service_scan', 'wpscan', 'dirb_scan']
-        exploit = ['upload_rce_shell', 'check_user_id', 'check_netstat_t', 'read_resolv', 'check_network_config', 'check_ps_a', 'check_release', 'read_group', 'read_passwd', 'check_date', 'list_web_dir', 'check_wp_config', 'dump_wp_users', 'read_profile']
-        cracking = ['online_cracking']
-
-        msa_labels = recon + exploit + cracking + exfil
-
-        df_attack_period = df[(df['start_time_dt'] >= self.times[self.scenario]["attack_start"]) & (df['end_time_dt'] <= self.times[self.scenario]["attack_end"])]
-
-        df_msa = df_attack_period[df_attack_period["label"].isin(msa_labels)]
-
-        phase_bounds_msa = (
-            df_msa
-            .groupby('label')['start_time_dt']
-            .agg(['min', 'max'])
-            .sort_values('min')
+    @staticmethod
+    def _remove_duplicates(df: pd.DataFrame) -> pd.DataFrame:
+        """Keep one entry per flow hash and sensor host."""
+        out = df.drop_duplicates(subset=["flow_hash", "sensor_host"]).drop(
+            columns=["flow_hash", "start_hash", "end_hash"]
         )
-        phase_bounds_msa_no_exfil = (
-            df_msa[df_msa['label'] != 'data exfiltration']
-            .groupby('label')['start_time_dt']
-            .agg(['min', 'max'])
-            .sort_values('min')
-        )
+        logger.info(f"[ait] Removed duplicates: {df.shape} -> {out.shape}")
+        return out
 
-        def label_phase(label):
-            if label in exfil:
-                return 1
-            if label in recon:
-                return 2
-            elif label in exploit:
-                return 3
-            elif label in cracking:
-                return 4
-            else: # benign or unknown
-                return 0
-            
+    def _label_flows_with_attack_phases(self, sim_path: Path) -> pd.DataFrame:
+        # As in the notebook, the phases are added to the re-loaded CSV
+        df = pd.read_csv(sim_path)
         df["phase"] = df["label"].apply(label_phase)
-        label_counts = df["phase"].value_counts()
-        print("Phase distribution:")
-        print(label_counts)
-        df.to_csv((self.data_scenario_path / "all_flows_labeled.csv"), index=False)
-
+        logger.info(f"[ait] Phase distribution: {df['phase'].value_counts().sort_index().to_dict()}")
+        replace_atomically(self.labeled_flows_path, lambda tmp: df.to_csv(tmp, index=False))
         return df
 
-    
-    def _clean_up_intermediate_files(self):
-        """Optionally clean up intermediate files to save space."""
-        if self.raw_path.exists():
-            shutil.rmtree(self.raw_path)
-            logger.info(f"[{self.dataset_name}] Cleaned up raw data at {self.raw_path}")
-        if self.interim_path.exists():
-            shutil.rmtree(self.interim_path)
-            logger.info(f"[{self.dataset_name}] Cleaned up interim data at {self.interim_path}")
-        found_csv_files = list(self.data_scenario_path.glob("*.csv"))
-        csvs_to_clean = [f for f in found_csv_files if f.name not in ["all_flows_labeled.csv"]]
-        for csv_file in csvs_to_clean:
-            shutil.rmtree(csv_file, ignore_errors=True)
+    # ------------------------------------------------------------------
+    # Symbolic representation (DeepProbLog / DeepLog), revisited in step 2
+    # ------------------------------------------------------------------
 
     def _to_deepproblog(self):
         print("Converting dataset into DeepLog compatible processing...")
@@ -511,7 +400,10 @@ class AITDataset(AttackDataset):
         print(f"[✓] Converted dataset into DeepProbLog compatible processing with {len(self.data)} samples.")
 
 
-    def to_query(self, i):  
+    def to_query(self, i):
+        # TODO(step 2): revisit together with the DeepLog port.
+        from deepproblog.query import Query
+        from problog.logic import Constant, Term
 
         ex = self.data[i]
         flags = ex["flags"]

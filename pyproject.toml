@@ -1,19 +1,37 @@
 [project]
 name = "deepchronos"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "DeepChronos: neuro-symbolic detection of multi-step network attacks"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12,<3.13"
+# pandas / scikit-learn / numpy stay on the release lines used by the original
+# (main-branch) pipeline, so that dataset processing gives identical outputs.
 dependencies = [
-    "deepproblog>=2.0.6",
-    "imblearn>=0.0",
-    "keras>=3.12.0",
-    "matplotlib>=3.10.7",
-    "pandas>=2.3.3",
-    "psutil>=7.2.2",
-    "pyswip>=0.3.3",
-    "scikit-learn>=1.7.2",
-    "seaborn>=0.13.2",
-    "shap>=0.49.1",
-    "tensorflow>=2.20.0",
+    "numpy>=2.2.6,<2.3",
+    "pandas>=2.3.3,<2.4",
+    "scikit-learn>=1.7.2,<1.8",
+    "scipy>=1.15",
+    "torch>=2.9.1",
+    "joblib>=1.4",
+    "matplotlib>=3.10",
+    "seaborn>=0.13",
+    "psutil>=7.0",
+]
+
+[project.optional-dependencies]
+# Original DeepProbLog implementation, only needed to compare against the paper's models.
+legacy = [
+    "deepproblog==2.0.6",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ipykernel>=6.29",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "golden: slow equivalence tests against the original (paper) artifacts in experiments/ and reports/",
 ]

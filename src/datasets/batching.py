@@ -1,0 +1,99 @@
+"""
+Fast batched iteration over an AttackDataset on any device (CUDA, MPS or CPU).
+
+The per-flow feature matrix lives on the device once; a batch of windows is gathered with
+one indexing operation, features[t[:, None] + arange(w)], instead of collating thousands of
+[w, F] tensors in a DataLoader. This keeps the GPU busy and the memory footprint small
+(the feature matrix of AIT santos is ~80 MB, the materialised w100 windows ~8 GB).
+
+Sampling reproduces the original training loop (src/baselines/lstm.py on the main branch):
+a DataLoader with a WeightedRandomSampler, weights 1 / class count, num_samples = len(data),
+with replacement. Each epoch it consumes the global CPU RNG in the same order as
+`iter(DataLoader)` (one int64 for the worker base seed, then torch.multinomial), so with
+the same seed the batches are the same as in the original code.
+"""
+
+from typing import Iterator, Optional
+
+import numpy as np
+import torch
+
+
+def class_balanced_weights(labels: torch.Tensor) -> torch.Tensor:
+    """
+    Per-sample weights 1 / count(class), as build_weighted_sampler of the original code
+    (float32 weights, which WeightedRandomSampler stores as float64).
+    """
+    labels_np = labels.cpu().numpy()
+    class_counts = np.bincount(labels_np)
+    sample_weights = (1.0 / class_counts)[labels_np]
+    return torch.from_numpy(sample_weights).float().double()
+
+
+class WindowBatcher:
+    """
+    Iterate over (windows [B, w, F], labels [B]) batches of a torch-mode AttackDataset.
+
+    Args:
+        dataset: an AttackDataset with data_mode="torch".
+        batch_size: batch size.
+        device: device on which windows are built and returned.
+        sampling: "sequential" (evaluation order), "shuffle" or "weighted"
+            (class-balanced sampling with replacement, the original LSTM protocol).
+        drop_last: drop the last incomplete batch.
+        generator: optional torch.Generator for sampling; None uses the global RNG
+            (needed to reproduce the original random stream).
+    """
+
+    SAMPLING = ("sequential", "shuffle", "weighted")
+
+    def __init__(
+        self,
+        dataset,
+        batch_size: int,
+        device: torch.device | str = "cpu",
+        sampling: str = "sequential",
+        drop_last: bool = False,
+        generator: Optional[torch.Generator] = None,
+    ):
+        if sampling not in self.SAMPLING:
+            raise ValueError(f"sampling must be one of {self.SAMPLING}")
+        self.batch_size = int(batch_size)
+        self.device = torch.device(device)
+        self.sampling = sampling
+        self.drop_last = drop_last
+        self.generator = generator
+        self.window_size = dataset.window_size
+
+        self.features = dataset.features.to(self.device)
+        self.t = torch.as_tensor(dataset.t, dtype=torch.long).to(self.device)
+        self.labels = dataset.labels.to(self.device)
+        self.offsets = torch.arange(self.window_size, device=self.device)
+        self.num_samples = len(self.t)
+        self.weights = class_balanced_weights(dataset.labels) if sampling == "weighted" else None
+
+    def __len__(self) -> int:
+        if self.drop_last:
+            return self.num_samples // self.batch_size
+        return (self.num_samples + self.batch_size - 1) // self.batch_size
+
+    def _epoch_order(self) -> torch.Tensor:
+        """Sample order of one epoch, drawn on the CPU (identical on every device)."""
+        if self.sampling == "sequential":
+            return torch.arange(self.num_samples)
+        # iter(DataLoader) first draws the base seed for its workers ...
+        torch.empty((), dtype=torch.int64).random_(generator=self.generator)
+        # ... then the sampler draws the epoch's indices
+        if self.sampling == "weighted":
+            return torch.multinomial(self.weights, self.num_samples, replacement=True, generator=self.generator)
+        return torch.randperm(self.num_samples, generator=self.generator)
+
+    def gather(self, idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Windows and labels of the given sample indices (on self.device)."""
+        starts = self.t[idx]
+        return self.features[starts[:, None] + self.offsets], self.labels[idx]
+
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        order = self._epoch_order().to(self.device)
+        for i in range(len(self)):
+            yield self.gather(order[i * self.batch_size : (i + 1) * self.batch_size])

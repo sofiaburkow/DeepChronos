@@ -1,35 +1,31 @@
 """
-Datasets module for multi-step attack detection.
+Datasets for multi-step attack detection.
 
-Architecture: Composition-based wrapper pattern for flexibility
+    AttackDataset (ABC): processing pipeline, windows, train/test split
+        AITDataset:   AIT-LDS V2 scenarios (santos, fox, ...)
+        DARPADataset: DARPA 2000 LLDOS 1.0 (s1_inside, s1_dmz)
 
-    AttackDataset (ABC)
-        - AITDataset (full implementation)
-        - DARPADataset (full implementation)
-        - Extensible for custom datasets
-    
-    Wrapper classes for output format:
-        - LSTMWrapper: outputs (X, y)
-        - DeepProbLogWrapper: outputs (X, y, dpl_features)
+    WindowBatcher: fast batched iteration on CPU / CUDA / MPS.
 
-Usage:
-    Composable: lstm_ds = LSTMWrapper(AITDataset(...))
-    Convenient: lstm_ds = AITLSTMDataset(...)
-    
-See README.md and USAGE.py for detailed documentation.
+Example:
+    train = AITDataset(scenario="santos", split="train", window_size=100)
+    for x, y in WindowBatcher(train, batch_size=64, device="mps", sampling="weighted"):
+        ...
 """
 
-
 from src.datasets.base import AttackDataset
-from src.datasets.darpa import DARPADataset
 from src.datasets.ait import AITDataset
+from src.datasets.darpa import DARPADataset
+from src.datasets.batching import WindowBatcher
 
 
-__all__ = [
-    # Base classes
-    "AttackDataset",
-    # DARPA datasets
-    "DARPADataset",
-    # AIT datasets
-    "AITDataset",
-]
+DATASETS = {"ait": AITDataset, "darpa": DARPADataset}
+
+
+def get_dataset_class(name: str) -> type[AttackDataset]:
+    if name not in DATASETS:
+        raise ValueError(f"Unknown dataset {name!r}, expected one of {list(DATASETS)}")
+    return DATASETS[name]
+
+
+__all__ = ["AttackDataset", "AITDataset", "DARPADataset", "WindowBatcher", "DATASETS", "get_dataset_class"]

@@ -1,21 +1,26 @@
 import torch.nn as nn
-from .lstm import LSTMClassifier, EnsembleLSTMClassifier
 
-ALLOWED_MODES = ["single", "ensemble"]
+from .lstm import EnsembleLSTMClassifier, LSTMClassifier
 
 
-def import_lstm(dataset: str = "ait", scenario: str = "fox", mode: str = "single") -> nn.Module:
-    assert mode in ALLOWED_MODES, f"LSTM import mode '{mode}' not recognized, it should be in {ALLOWED_MODES}!"
-    if mode == "single":
-        return LSTMClassifier(input_dim=55,
-                              hidden_dim=64,
-                              output_dim=2,
-                              with_softmax=False)
-    elif mode == "ensemble":
-        return EnsembleLSTMClassifier(input_dim=55,
-                                    n_networks=5,
-                                    hidden_dim=64,
-                                    output_dim=2,
-                                    with_softmax=False)
-    else:
-        raise RuntimeError("Something went wrong with the execution of the import_lstm method!")
+LSTM_MODES = ("multiclass", "ensemble")
+
+
+def build_lstm(mode: str, input_dim: int, num_classes: int, hidden_dim: int = 64) -> nn.Module:
+    """
+    Neural baselines of the paper. Both predict the attack step directly (benign + phases)
+    and return logits.
+        multiclass: one LSTM + MLP head.
+        ensemble:   one LSTM per attack phase, hidden states concatenated + MLP head.
+    """
+    if mode == "multiclass":
+        return LSTMClassifier(input_dim=input_dim, hidden_dim=hidden_dim, output_dim=num_classes, with_softmax=False)
+    if mode == "ensemble":
+        return EnsembleLSTMClassifier(
+            input_dim=input_dim,
+            n_networks=num_classes - 1,
+            hidden_dim=hidden_dim,
+            output_dim=num_classes,
+            with_softmax=False,
+        )
+    raise ValueError(f"Unknown LSTM mode {mode!r}, expected one of {LSTM_MODES}")

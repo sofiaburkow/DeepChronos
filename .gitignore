@@ -38,3 +38,5 @@ experiments
 .DS_Store
 
 src/deeplog/output/*
+# Run logs
+logs/

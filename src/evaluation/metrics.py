@@ -227,4 +227,4 @@ def save_dpl_metrics(
         with open(out_path, "w") as f:
             json.dump(data, f, indent=2, default=str)
 
-    print(f"\Metrics saved under {Path(experiment_dir)}")
+    print(f"\nMetrics saved under {Path(experiment_dir)}")

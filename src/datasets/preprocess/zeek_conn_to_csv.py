@@ -4,6 +4,8 @@ import csv
 
 import pandas as pd
 
+from src.utils.locks import replace_atomically
+
 
 def safe_int(val, default=0):
     """
@@ -27,13 +29,14 @@ def safe_float(val, default=0.0):
 
 def parse_conn_log(input_file: Path, output_csv: Path):
     """
-    Convert a Zeek conn.log file into a structured CSV file.
+    Convert a Zeek conn.log file into a structured CSV file (written whole or not at all).
     """
 
     print(f"[+] Converting {input_file.name} → {output_csv.name}")
+    replace_atomically(output_csv, lambda tmp: _write_conn_csv(input_file, tmp))
 
-    output_csv.parent.mkdir(parents=True, exist_ok=True)
 
+def _write_conn_csv(input_file: Path, output_csv: Path):
     with open(input_file) as f, open(output_csv, "w", newline="") as out:
         writer = csv.writer(out)
 

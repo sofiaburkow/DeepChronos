@@ -82,12 +82,28 @@ DPL_FEATURES = (
     + FEATURES.metadata_features
 )
 
-ALL_FEATURES = (
-    FEATURES.flow_features
-    + FEATURES.behavioral_features
-    + FEATURES.port_features
-    + FEATURES.rule_features
-    + FEATURES.metadata_features
-)
+# Per-flow attributes kept next to each window for the symbolic part (phase flags, rules).
+LOGIC_FEATURES = list(dict.fromkeys(DPL_FEATURES))
 
-ALL_FEATURES = list(set(ALL_FEATURES))
+
+class _FeatureGroups:
+    """Feature groups for the network input. Names follow the original pipeline."""
+
+    _groups = {
+        "flowonly": FLOW_ONLY_FEATURES,
+        "base": BASE_FEATURES,
+        "portaware": PORT_AWARE_FEATURES,
+    }
+    _aliases = {"flow_only": "flowonly", "port_aware": "portaware"}
+
+    def canonical(self, name: str) -> str:
+        name = self._aliases.get(name, name)
+        if name not in self._groups:
+            raise ValueError(f"Unknown feature group {name!r}, expected one of {list(self._groups)}")
+        return name
+
+    def features(self, name: str) -> list[str]:
+        return list(self._groups[self.canonical(name)])
+
+
+FEATURE_GROUPS = _FeatureGroups()

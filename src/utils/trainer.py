@@ -1,274 +1,210 @@
-from dataclasses import dataclass, field
-from typing import Optional, Callable, Dict, Any, List
+"""
+Generic training loop.
+
+Batches are tuples (*inputs, target) already on the training device (see
+src.datasets.batching.WindowBatcher); the model is called as model(*inputs). The running
+loss is accumulated on the device and read once per epoch, without per-batch .item() calls.
+
+On MPS the loops wait for the GPU after every batch. MPS does not bound the work the CPU queues:
+without a wait the CPU queues a whole epoch, and the driver keeps the buffers of every queued
+batch (AIT ensemble: about 8 MB per batch, about 32 GB per epoch; four such runs froze the
+machine). Waiting keeps the driver memory flat (1.15 GB) and is also faster (20 vs 30 ms per
+batch). CUDA bounds its queue, so there the loops do not wait.
+"""
+
+import logging
 import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+import numpy as np
 import torch
+
+from src.utils.checkpoints import (
+    capture_rng_state,
+    load_checkpoint,
+    restore_rng_state,
+    save_checkpoint,
+    settings_changes,
+    to_cpu,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+def get_device(preference: str = "auto") -> torch.device:
+    """'auto' picks CUDA, then MPS (Apple silicon), then CPU."""
+    if preference != "auto":
+        return torch.device(preference)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def synchronize(device: torch.device):
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
 
 
 @dataclass
-class TrainingSettings:
-    """Dataclass containing all training configuration settings."""
-    learning_rate: float
-    n_epochs: int
-    model_dir: Optional[str] = None
-    device: Optional[str] = None  # None means auto-detect
-    save_best: bool = True
-    save_every: Optional[int] = None
-    log_interval: int = 10
-    early_stopping_patience: Optional[int] = None
+class TrainingHistory:
+    train_loss: list[float] = field(default_factory=list)
+    val_loss: list[float] = field(default_factory=list)
+    epoch_time: list[float] = field(default_factory=list)
+    stopped_epoch: Optional[int] = None  # early stopping
+    resumed_at: list[int] = field(default_factory=list)  # epochs where a stopped training continued
 
 
 class Trainer:
-    """A general-purpose trainer class that works with any PyTorch model, optimizer, and loss function."""
-  
+    """
+    Args:
+        model: torch module returning logits (or log-probabilities, with a matching loss_fn).
+        optimizer: optimizer over the model parameters.
+        loss_fn: loss(output, target).
+        device: device of the model and of the batches.
+        predict_fn: output -> predicted class (default: argmax over dim 1).
+    """
+
     def __init__(
         self,
         model: torch.nn.Module,
         optimizer: torch.optim.Optimizer,
         loss_fn: Callable,
-        train_loader: torch.utils.data.DataLoader,
-        test_loader: torch.utils.data.DataLoader,
-        settings: TrainingSettings,
-        model_save_path: Optional[str] = None,
-        custom_forward: Optional[Callable] = None,
-        custom_predict_fn: Optional[Callable] = None,
-        callbacks: Optional[List[Callable]] = None,
+        device: torch.device,
+        predict_fn: Optional[Callable] = None,
     ):
-        """
-        Initialize the Trainer.
-        
-        Args:
-            model: PyTorch model to train.
-            optimizer: PyTorch optimizer.
-            loss_fn: Loss function that takes (output, target) and returns loss.
-            train_loader: DataLoader for training data.
-            test_loader: DataLoader for test/validation data.
-            settings: TrainingSettings dataclass with training configuration.
-            model_save_path: Optional path to save the best model. 
-                             Defaults to settings.model_dir if provided.
-            custom_forward: Optional function(model, batch) -> (output, target) 
-                           for models with non-standard forward signatures.
-            custom_predict_fn: Optional function(output) -> predictions for custom prediction logic.
-            callbacks: Optional list of callback functions(epoch, metrics) called after each epoch.
-        """
-        self.model = model
+        self.model = model.to(device)
         self.optimizer = optimizer
         self.loss_fn = loss_fn
-        self.train_loader = train_loader
-        self.test_loader = test_loader
-        self.settings = settings
-        self.model_save_path = model_save_path or settings.model_dir
-        self.custom_forward = custom_forward
-        self.custom_predict_fn = custom_predict_fn
-        self.callbacks = callbacks or []
-        
-        # Set device
-        if settings.device:
-            self.device = torch.device(settings.device)
-        else:
-            self.device = torch.device(
-                "mps" if torch.backends.mps.is_available()
-                else "cuda" if torch.cuda.is_available()
-                else "cpu"
-            )
-        self.model.to(self.device)
-        
-        # Track best model
-        self.best_test_acc = 0.0
-        self.patience_counter = 0
+        self.device = device
+        self.predict_fn = predict_fn or (lambda output: output.argmax(dim=1))
+        self._wait_each_batch = device.type == "mps"
 
+    def _end_batch(self):
+        """On MPS, wait for the batch to finish (see the module docstring)."""
+        if self._wait_each_batch:
+            torch.mps.synchronize()
 
-        
-        
-    def _forward(self, batch: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run forward pass through the model."""
-        if self.custom_forward is not None:
-            return self.custom_forward(self.model, batch)
-        
-        # print(f"Batch type: {type(batch)}, Batch length: {len(batch)}, Batch: {batch}")
-        
-        # Check batch tuple structure
-        if isinstance(batch, (list, tuple)) and len(batch) == 2:
-            data, target = batch
-            data, target = data.to(self.device), target.to(self.device)
-            # print(f"Found {len(data)} input datas and 1 target in the batch.")
-            # print(f"Data: {data}, Label: {target}")
-            output = self.model(data)
-        elif isinstance(batch, (list, tuple)) and len(batch) > 2:
-            target = batch[-1]
-            target = target.to(self.device)
-            data = batch[:-1]
-            data = [d.to(self.device) for d in data]
-            # print(f"Found {len(data)} input datas and 1 target in the batch.")
-            # print(f"Data: {data}, Label: {target}")
-            output = self.model(*data)
-        return output, target
-    
-    def _get_predictions(self, output):
-        """Extract predictions from model output."""
-        if self.custom_predict_fn is not None:
-            return self.custom_predict_fn(output)
-        return output.argmax(dim=1)
-    
-    def train_epoch(self, epoch):
-        """Train for one epoch."""
+    def train_epoch(self, batches: Iterable) -> float:
         self.model.train()
-        correct = 0
-        total = 0
-        total_batches = len(self.train_loader)
-        epoch_start_time = time.time()
-        
-        for batch_idx, batch in enumerate(self.train_loader):
-            self.optimizer.zero_grad()
-            # print(f"batch: {batch}")
-            output, target = self._forward(batch)
-            
-            loss = self.loss_fn(output, target)
+        total = torch.zeros((), device=self.device)
+        n_batches = 0
+        for *inputs, target in batches:
+            self.optimizer.zero_grad(set_to_none=True)
+            loss = self.loss_fn(self.model(*inputs), target)
             loss.backward()
             self.optimizer.step()
-            
-            preds = self._get_predictions(output)
-            correct += (preds == target).sum().item()
-            total += target.size(0)
-            
-            # Show train progress
-            current_train_acc = (correct / total) * 100.0 if total > 0 else 0.0
-            elapsed = time.time() - epoch_start_time
-            self._print_progress(
-                epoch, batch_idx + 1, total_batches, 
-                current_train_acc, self.settings.learning_rate, 
-                None, elapsed
-            )
-        
-        epoch_time = time.time() - epoch_start_time
-        final_train_acc = (correct / total) * 100.0 if total > 0 else 0.0
-        return final_train_acc, epoch_time, loss.item()
-    
-    def test(self):
-        """Evaluate model on test/validation set."""
+            total += loss.detach()
+            n_batches += 1
+            self._end_batch()
+        return (total / max(n_batches, 1)).item()
+
+    @torch.no_grad()
+    def evaluate_loss(self, batches: Iterable) -> float:
         self.model.eval()
-        correct = 0
-        total = 0
-        test_loss = 0.0
-        
-        with torch.no_grad():
-            for index, batch in enumerate(self.test_loader):
-                output, target = self._forward(batch)
-                test_loss += self.loss_fn(output, target).item()
-                preds = self._get_predictions(output)
-                correct += (preds == target).sum().item()
-                total += target.size(0)
-                if index == 0:
-                    print(f"Test batch {index}: output={output}, target={target}, preds={preds}")
-        
-        avg_loss = test_loss / len(self.test_loader) if len(self.test_loader) > 0 else 0.0
-        test_acc = (correct / total) * 100.0 if total > 0 else 0.0
-        return test_acc, avg_loss
-    
-    def _print_progress(self, epoch, batch, total_batches, train_acc, lr, test_acc=None, time_taken=None):
-        """Print training progress bar."""
-        width = 20
-        filled = int(width * batch / total_batches) if total_batches > 0 else 0
-        bar = '=' * filled + ' ' * (width - filled)
-        
-        test_acc_str = f"{test_acc:.2f}%" if test_acc is not None else "N/A"
-        time_str = f"{time_taken:.1f}s" if time_taken is not None else "N/A"
-        train_acc_str = f"{train_acc:.2f}%"
-        
-        msg = (f"Epoch {epoch:2d}/{self.settings.n_epochs:2d} | [{bar}] "
-               f"{int(100 * batch / total_batches if total_batches > 0 else 0):3d}% | "
-               f"Train Acc: {train_acc_str:>7} | LR: {lr:.5f} | "
-               f"Test Acc: {test_acc_str:>7} | Time: {time_str:>6}")
-        print(f"\r{msg}", end="", flush=True)
-    
-    def _save_model(self, path):
-        """Save model state dict to file."""
-        if path is None:
-            return
-        print(f"\nSaving model to: {path}...")
-        torch.save(self.model.state_dict(), path)
-        print(f"\nSaved model to: {path}")
-    
-    def train(self) -> Dict[str, List[Any]]:
+        total = torch.zeros((), device=self.device)
+        n_batches = 0
+        for *inputs, target in batches:
+            total += self.loss_fn(self.model(*inputs), target)
+            n_batches += 1
+            self._end_batch()
+        return (total / max(n_batches, 1)).item()
+
+    def fit(
+        self,
+        train_batches: Iterable,
+        epochs: int,
+        val_batches: Optional[Iterable] = None,
+        patience: Optional[int] = None,
+        min_delta: float = 0.0,
+        checkpoint: Optional[Path] = None,
+        settings: Optional[dict] = None,
+    ) -> TrainingHistory:
         """
-        Main training loop.
-        
-        Returns:
-            Dictionary containing training history with keys:
-            - 'train_acc': list of training accuracies per epoch
-            - 'test_acc': list of test accuracies per epoch
-            - 'train_loss': list of training losses per epoch
-            - 'test_loss': list of test losses per epoch
-            - 'epoch_times': list of epoch durations
+        Train for `epochs` epochs. With val_batches and patience, stop when the validation
+        loss has not improved for `patience` epochs and restore the best weights (the
+        original LSTM protocol of the paper trains the full 50 epochs without validation).
+
+        With `checkpoint`, the state after every epoch is saved there, and a training that
+        finds a checkpoint continues from it, unless it was saved with other `settings` or
+        cannot be read: then it trains from scratch (see src.utils.checkpoints).
         """
-        history = {
-            'train_acc': [],
-            'test_acc': [],
-            'train_loss': [],
-            'test_loss': [],
-            'epoch_times': [],
-        }
-        
-        print(f"\nTraining on device: {self.device}")
-        print(f"Model: {self.model.__class__.__name__}")
-        print(f"Optimizer: {self.optimizer.__class__.__name__}")
-        print(f"Loss function: {self.loss_fn.__class__.__name__}")
-        print("=" * 80)
-        
-        for epoch in range(1, self.settings.n_epochs + 1):
-            train_acc, epoch_time, train_loss = self.train_epoch(epoch)
-            test_acc, test_loss = self.test()
-            
-            # Store history
-            history['train_acc'].append(train_acc)
-            history['test_acc'].append(test_acc)
-            history['train_loss'].append(train_loss)
-            history['test_loss'].append(test_loss)
-            history['epoch_times'].append(epoch_time)
-            
-            # Reprint finalized epoch progress
-            total_b = len(self.train_loader)
-            self._print_progress(epoch, total_b, total_b, train_acc, 
-                                self.settings.learning_rate, test_acc, epoch_time)
-            print()
-            
-            # Save best model
-            if self.settings.save_best and test_acc > self.best_test_acc:
-                self.best_test_acc = test_acc
-                self._save_model(self.model_save_path)
-                self.patience_counter = 0
-            else:
-                self.patience_counter += 1
-            
-            # Periodic save
-            if self.settings.save_every and epoch % self.settings.save_every == 0:
-                periodic_path = None
-                if self.model_save_path:
-                    import os
-                    base, ext = os.path.splitext(self.model_save_path)
-                    periodic_path = f"{base}_epoch{epoch}{ext}"
-                self._save_model(periodic_path)
-            
-            # Callbacks
-            metrics = {
-                'epoch': epoch,
-                'train_acc': train_acc,
-                'test_acc': test_acc,
-                'train_loss': train_loss,
-                'test_loss': test_loss,
-                'epoch_time': epoch_time,
-            }
-            for callback in self.callbacks:
-                callback(epoch, metrics)
-            
-            # Early stopping
-            if (self.settings.early_stopping_patience and 
-                self.patience_counter >= self.settings.early_stopping_patience):
-                print(f"\nEarly stopping triggered after {epoch} epochs.")
-                print(f"Best test accuracy: {self.best_test_acc:.2f}%")
+        history = TrainingHistory()
+        best_loss, best_state, waited = np.inf, None, 0
+        first_epoch = 1
+        saved = load_checkpoint(checkpoint) if checkpoint is not None else None
+        if saved is not None and (changes := settings_changes(saved["settings"], settings or {})):
+            logger.warning(f"The checkpoint {checkpoint} was saved with other settings ({changes}): "
+                           f"training from scratch")
+            saved = None
+        if saved is not None:
+            self.model.load_state_dict(saved["model"])
+            self.optimizer.load_state_dict(saved["optimizer"])
+            history = TrainingHistory(**saved["history"])
+            best_loss, best_state, waited = saved["early_stopping"]
+            restore_rng_state(saved["rng"])
+            first_epoch = saved["epoch"] + 1
+            if first_epoch <= epochs and history.stopped_epoch is None:
+                history.resumed_at.append(first_epoch)
+                logger.info(f"Continuing from epoch {first_epoch} (checkpoint {checkpoint})")
+        if history.stopped_epoch is not None:
+            first_epoch = epochs + 1  # the training had already stopped early
+
+        for epoch in range(first_epoch, epochs + 1):
+            start = time.perf_counter()
+            train_loss = self.train_epoch(train_batches)
+            history.train_loss.append(train_loss)
+            message = f"epoch {epoch:3d}/{epochs}  train loss {train_loss:.5f}"
+
+            if val_batches is not None:
+                val_loss = self.evaluate_loss(val_batches)
+                history.val_loss.append(val_loss)
+                message += f"  val loss {val_loss:.5f}"
+                if patience is not None:
+                    if val_loss < best_loss - min_delta:
+                        best_loss, waited = val_loss, 0
+                        best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                    else:
+                        waited += 1
+
+            synchronize(self.device)
+            history.epoch_time.append(time.perf_counter() - start)
+            logger.info(f"{message}  ({history.epoch_time[-1]:.1f}s)")
+
+            early_stop = patience is not None and val_batches is not None and waited >= patience
+            if early_stop:
+                history.stopped_epoch = epoch
+                logger.info(f"Early stopping at epoch {epoch}")
+            if checkpoint is not None:
+                save_checkpoint({
+                    "epoch": epoch,
+                    "settings": settings or {},
+                    "model": to_cpu(self.model.state_dict()),
+                    "optimizer": to_cpu(self.optimizer.state_dict()),
+                    "history": asdict(history),
+                    "early_stopping": (best_loss, best_state, waited),
+                    "rng": capture_rng_state(),
+                }, Path(checkpoint))
+            if early_stop:
                 break
-        
-        print("=" * 80)
-        print(f"Training complete!")
-        print(f"Best test accuracy: {self.best_test_acc:.2f}%")
-        
+
+        if best_state is not None:
+            self.model.load_state_dict(best_state)
         return history
+
+    @torch.no_grad()
+    def predict(self, batches: Iterable) -> tuple[np.ndarray, np.ndarray]:
+        """Returns (y_true, y_pred) as numpy arrays, in batch order."""
+        self.model.eval()
+        y_true, y_pred = [], []
+        for *inputs, target in batches:
+            y_pred.append(self.predict_fn(self.model(*inputs)))
+            y_true.append(target)
+            self._end_batch()
+        return torch.cat(y_true).cpu().numpy(), torch.cat(y_pred).cpu().numpy()
