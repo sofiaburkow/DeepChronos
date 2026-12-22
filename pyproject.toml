@@ -16,6 +16,7 @@ dependencies = [
     "matplotlib>=3.10",
     "seaborn>=0.13",
     "psutil>=7.0",
+    "pydeeplog==5.3.2",
 ]
 
 [project.optional-dependencies]

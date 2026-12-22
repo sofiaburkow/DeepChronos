@@ -8,6 +8,11 @@ from .variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER
 # Main-table configuration of the paper (window sizes selected by the ablation study)
 DEFAULT_SCENARIO = {"ait": "santos", "darpa": "s1_inside"}
 DEFAULT_WINDOW = {"ait": 100, "darpa": 10}
+# Detector of malicious windows that the paper's pretrained models start from (src/deepproblog/pretrain.py)
+PAPER_PRETRAINED_NET = {
+    "ait": "aitv2/santos/deepproblog/pretrained_nets/base/w100/full/models/multiclass.pth",
+    "darpa": "darpa2000/s1_inside/deepproblog/pretrained_nets/base/w10/full/models/multiclass.pth",
+}
 
 
 def get_arguments(argv=None):
@@ -22,6 +27,9 @@ def get_arguments(argv=None):
     parser.add_argument("--split_seed", type=int, default=123, help="seed of the train/test split")
     # Model and training
     parser.add_argument("--model", type=str, default="lstm_multiclass", choices=list(ALLOWED_MODELS))
+    parser.add_argument("--pretrained_net", type=Path, default=None,
+                        help="initial weights of the LSTM of the deepchronos_*_pretrained models, a detector of "
+                             "malicious windows; default: the one of the paper's runs, in the experiments folder")
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--eval_batch_size", type=int, default=1024,
                         help="batch size of the test predictions; it does not change them, only the memory "
@@ -39,4 +47,8 @@ def get_arguments(argv=None):
 
     args.scenario = args.scenario or DEFAULT_SCENARIO[args.dataset]
     args.window_size = args.window_size or DEFAULT_WINDOW[args.dataset]
+    if args.model.endswith("_pretrained"):
+        args.pretrained_net = args.pretrained_net or DEFAULT_EXPERIMENTS_FOLDER / PAPER_PRETRAINED_NET[args.dataset]
+    elif args.pretrained_net:
+        parser.error(f"--pretrained_net is only for the deepchronos_*_pretrained models, not {args.model}")
     return args

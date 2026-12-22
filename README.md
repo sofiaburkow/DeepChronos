@@ -55,13 +55,34 @@ at once use the GPU better: 4 is the best on an M3 Pro (`src/run/main_table.py -
 Datasets are downloaded and processed on first use, see `src/datasets/README.md`.
 
 
-## LSTM baselines (main table)
+## Main table: LSTM baselines and DeepChronos
 
 ```bash
 uv run python -m src.run.main_table run --jobs 4 --device mps     # CUDA: --jobs 1 --device cuda
-uv run python -m src.run.main_table summarize
+uv run python -m src.run.main_table summarize                     # reports/main_table/*.csv
+uv run python -m src.run.figures                                  # reports/main_table/figures/
 uv run pytest -m golden    # equivalence with the original pipeline and the paper's runs
 ```
+
+`--models` and `--datasets` select a part of the table. `src.run.figures` draws the paper's
+confusion matrices and predictions over time, for one seed (`--seed`, default 123).
+
+DeepChronos comes in four models, `deepchronos_<logic>_<training>`:
+
+- logic `temp` (T): the attack phase follows from the phases already seen for the source or the
+  destination of the flow; `temp_context` (T+R): the flow must also fit the rule of the phase
+  (ports, protocol, direction);
+- training `endtoend`: the LSTM is trained through the logic from random weights; `pretrained`: it
+  starts from a detector of malicious windows, by default the one of the paper's runs (in
+  `experiments/`, not in the repository; `--pretrained_net` of `src.run.train_and_test` sets another).
+
+The logic programs (`src/models/deepchronos/programs/`) run on
+[DeepLog](https://pypi.org/project/pydeeplog/) and replace those written for DeepProbLog
+(`src/deepproblog/models/`). Each is compiled once into a circuit whose inputs are the LSTM's
+probabilities and the attributes of the flow, as tensors. The tests check that it gives the
+probabilities and gradients of the original program on every kind of context
+(`tests/test_deepchronos.py`), and the answers that DeepProbLog saved for the paper's networks
+(`tests/test_reference_deepchronos.py`).
 
 Runs can be stopped at any time and continued, as in MIA_Bench. Each run saves a checkpoint
 after every epoch. Stop the runner with Ctrl-C, `kill <pid>` (the pid is in `status`) or by

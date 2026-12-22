@@ -5,6 +5,10 @@ Neural baselines (paper protocol, src/baselines/lstm.py on the main branch):
     Adam (lr 1e-3), batch 64, class-balanced sampling with replacement, cross-entropy on
     logits, 50 epochs, no validation split / early stopping, model of the last epoch.
 
+DeepChronos (paper protocol, src/deepproblog/train.py):
+    Adam (lr 1e-3), batch 64, shuffled windows (no class balancing), -log P(class) of the logic
+    program's answer, 50 epochs, model of the last epoch.
+
 Example:
     uv run python -m src.run.train_and_test --dataset ait --model lstm_multiclass --seed 123
 
@@ -33,7 +37,7 @@ import torch
 from src.datasets import WindowBatcher, get_dataset_class
 from src.evaluation.report import evaluate_predictions
 from src.evaluation.temporal import flow_start_times, phase_start_times
-from src.models import NEURAL_MODELS, import_model
+from src.models import DEEPCHRONOS_MODELS, import_model
 from src.utils.locks import FileLock, replace_atomically
 from src.utils.others import set_seed
 from src.utils.settings import get_arguments
@@ -55,7 +59,7 @@ def checkpoint_dir(out_dir, name: str):
 # Arguments that define a run: a checkpoint saved with other values is not continued. The
 # number of epochs may grow (no schedule depends on it); device and threads may change.
 RUN_SETTINGS = ("dataset", "scenario", "window_size", "feature_group", "split_ratio", "split_seed",
-                "model", "batch_size", "learning_rate", "seed")
+                "model", "pretrained_net", "batch_size", "learning_rate", "seed")
 
 
 def load_split(args, split: str):
@@ -68,7 +72,7 @@ def load_split(args, split: str):
         split_ratio=args.split_ratio,
         seed=args.split_seed,
         data_dir=args.data_dir,
-        data_mode="torch",
+        data_mode="deeplog" if args.model in DEEPCHRONOS_MODELS else "torch",
     )
 
 
@@ -82,9 +86,6 @@ def output_path(out_dir, sub: str, name: str):
 
 def main(argv=None):
     args = get_arguments(argv)
-    if args.model not in NEURAL_MODELS:
-        raise NotImplementedError(f"{args.model}: only the neural baselines are ported so far (step 1)")
-
     if args.num_threads:
         torch.set_num_threads(args.num_threads)
     device = get_device(args.device)
@@ -122,12 +123,21 @@ def train_and_test(args, device, name, out_dir, checkpoint):
     # Same order of random draws as the original script: seed, data, sampler, model init
     set_seed(args.seed)
     train_set, test_set = load_split(args, "train"), load_split(args, "test")
-    train_batches = WindowBatcher(train_set, args.batch_size, device, sampling="weighted")
+    is_deepchronos = args.model in DEEPCHRONOS_MODELS
+    train_batches = WindowBatcher(train_set, args.batch_size, device,
+                                  sampling="shuffle" if is_deepchronos else "weighted")
     test_batches = WindowBatcher(test_set, args.eval_batch_size, device, sampling="sequential")
 
-    model = import_model(args.model, input_dim=train_set.num_features, num_classes=train_set.num_classes)
+    model = import_model(args.model, input_dim=train_set.num_features, num_classes=train_set.num_classes,
+                         dataset=args.dataset, attribute_names=getattr(train_set, "attribute_names", None))
+    if args.pretrained_net:
+        model.network.load_state_dict(torch.load(args.pretrained_net, map_location="cpu", weights_only=True))
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
-    trainer = Trainer(model, optimizer, torch.nn.CrossEntropyLoss(), device)
+    if is_deepchronos:
+        from src.models.deepchronos import query_loss as loss_fn
+    else:
+        loss_fn = torch.nn.CrossEntropyLoss()
+    trainer = Trainer(model, optimizer, loss_fn, device)
 
     settings = {k: getattr(args, k) for k in RUN_SETTINGS}
     history = trainer.fit(train_batches, epochs=args.epochs, checkpoint=checkpoint, settings=settings)

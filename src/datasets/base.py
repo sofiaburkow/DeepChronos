@@ -71,8 +71,10 @@ class AttackDataset(Dataset, ABC):
     """
     Windowed flow dataset for one scenario and one split.
 
-    In "torch" mode an item is (window [w, F] float32, label long). Use
-    `src.datasets.batching.WindowBatcher` for fast batched iteration on a GPU.
+    In "torch" mode an item is (window [w, F] float32, label long). In "deeplog" mode it is
+    (window, attributes [A] float32, label), with the 0/1 attributes of the last flow that the
+    logic programs use, named in `attribute_names`. Use `src.datasets.batching.WindowBatcher`
+    for fast batched iteration on a GPU.
     """
 
     # Configuration (to be overridden by subclasses)
@@ -81,7 +83,11 @@ class AttackDataset(Dataset, ABC):
     num_attack_phases: int = None
 
     DATA_ROOT = DEFAULT_DATASETS_FOLDER
-    DATA_MODES = ("torch", "deepproblog", "deeplog")
+    DATA_MODES = ("torch", "deeplog")
+
+    # Attributes of a flow used by the logic programs (src/models/deepchronos/programs)
+    PROTOCOL_ATTRIBUTES = ("icmp", "tcp", "udp")
+    PORT_ATTRIBUTES: dict[str, tuple[int, int]] = {}  # name -> first and last destination port
 
     # Bump in a subclass when a change of its processing changes the outputs: existing builds
     # are then rebuilt. Builds without build_info.json count as version 1.
@@ -111,7 +117,7 @@ class AttackDataset(Dataset, ABC):
             data_dir: data root (defaults to $DEEPCHRONOS_DATA_DIR or <repo>/data).
             transform_pipeline: a fitted feature pipeline from another scenario (cross-scenario
                 experiments). If given, features are transformed with it and not cached.
-            data_mode: "torch", "deepproblog" or "deeplog".
+            data_mode: "torch" (windows, labels) or "deeplog" (windows, attributes, labels).
             cleanup: delete raw/ and interim/ after processing (keeps the labeled flows).
         """
         if self.dataset_name is None:
@@ -157,12 +163,10 @@ class AttackDataset(Dataset, ABC):
         # Load the split
         self._load_data()
 
-        if self.data_mode == "torch":
-            self._to_torch()
-        elif self.data_mode == "deepproblog":
-            self._to_deepproblog()
-        elif self.data_mode == "deeplog":
+        if self.data_mode == "deeplog":
             self._to_deeplog()
+        else:
+            self._to_torch()
 
     # ------------------------------------------------------------------
     # Class-level information
@@ -416,16 +420,11 @@ class AttackDataset(Dataset, ABC):
         return self.flow_features[starts[:, None] + np.arange(self.window_size)]
 
     def __getitem__(self, idx: int):
+        start = int(self.t[idx])
+        window = self.features[start : start + self.window_size]
         if self.data_mode == "deeplog":
-            return (
-                torch.as_tensor(self.window(idx)),
-                self.phases_tensor[idx].float(),
-                torch.as_tensor(self.labels[idx], dtype=torch.long),
-            )
-        if self.data_mode == "torch":
-            start = int(self.t[idx])
-            return self.features[start : start + self.window_size], self.labels[idx]
-        return self.window(idx), self.labels[idx]
+            return window, self.attributes[idx], self.labels[idx]
+        return window, self.labels[idx]
 
     # ------------------------------------------------------------------
     # Output formats
@@ -436,18 +435,38 @@ class AttackDataset(Dataset, ABC):
         self.labels = torch.as_tensor(self.labels, dtype=torch.long)
 
     def _to_deeplog(self):
-        # TODO(step 2): replace with the DeepLog representation (flags + flow attributes as tensors).
-        self._to_deepproblog()
-        flags = [list(d["flags"].values()) for d in self.data]
-        self.phases_tensor = torch.tensor(flags, dtype=torch.long).sum(dim=1)
+        """The torch format, and the attributes of the logic programs as a tensor [N, A] of 0/1."""
+        attributes = self._flow_attributes()
+        self.attribute_names = tuple(attributes)
+        self.attributes = torch.from_numpy(np.column_stack(list(attributes.values())).astype(np.float32))
+        self._to_torch()
+
+    def _flow_attributes(self) -> dict[str, np.ndarray]:
+        """Attributes of the last flow of each window, as boolean arrays."""
+        flags = self._phase_flags()
+        attributes = {f"phase{p}_seen": flags[:, p - 1] for p in range(1, self.num_attack_phases)}
+        attributes["home_orig"] = self.logic_features["local_orig"].astype(str) == "T"
+        attributes["home_resp"] = self.logic_features["local_resp"].astype(str) == "T"
+        protocol = self.logic_features["proto"].astype(str)
+        attributes.update({name: protocol == name for name in self.PROTOCOL_ATTRIBUTES})
+        port = self.logic_features["dport"]
+        attributes.update({name: (port >= first) & (port <= last)
+                           for name, (first, last) in self.PORT_ATTRIBUTES.items()})
+        return attributes
+
+    def _time_order(self) -> np.ndarray:
+        """
+        Windows of the split by the start time of their last flow. np.argsort is not stable: the
+        call must stay the one of the original code, for the same order of equal start times.
+        """
+        return np.argsort(self.logic_features["start_time"].astype(float))
 
     @abstractmethod
-    def _to_deepproblog(self):
-        """Build the per-window symbolic data (phase flags from the attack history)."""
-
-    @abstractmethod
-    def to_query(self, i):
-        """DeepProbLog query of window i."""
+    def _phase_flags(self) -> np.ndarray:
+        """
+        [N, P - 1] booleans: which of the phases 1, ..., P - 1 count as seen before the last flow
+        of each window (the attack history of its source and destination, within the split).
+        """
 
 
 __all__ = ["AttackDataset"]

@@ -32,14 +32,15 @@ def class_balanced_weights(labels: torch.Tensor) -> torch.Tensor:
 
 class WindowBatcher:
     """
-    Iterate over (windows [B, w, F], labels [B]) batches of a torch-mode AttackDataset.
+    Iterate over the batches of an AttackDataset: (windows [B, w, F], labels [B]) in "torch" mode,
+    (windows, attributes [B, A], labels) in "deeplog" mode.
 
     Args:
-        dataset: an AttackDataset with data_mode="torch".
+        dataset: an AttackDataset.
         batch_size: batch size.
         device: device on which windows are built and returned.
-        sampling: "sequential" (evaluation order), "shuffle" or "weighted"
-            (class-balanced sampling with replacement, the original LSTM protocol).
+        sampling: "sequential" (evaluation order), "shuffle" (the original DeepChronos protocol) or
+            "weighted" (class-balanced sampling with replacement, the original LSTM protocol).
         drop_last: drop the last incomplete batch.
         generator: optional torch.Generator for sampling; None uses the global RNG
             (needed to reproduce the original random stream).
@@ -68,6 +69,8 @@ class WindowBatcher:
         self.features = dataset.features.to(self.device)
         self.t = torch.as_tensor(dataset.t, dtype=torch.long).to(self.device)
         self.labels = dataset.labels.to(self.device)
+        attributes = getattr(dataset, "attributes", None)
+        self.attributes = attributes.to(self.device) if attributes is not None else None
         self.offsets = torch.arange(self.window_size, device=self.device)
         self.num_samples = len(self.t)
         self.weights = class_balanced_weights(dataset.labels) if sampling == "weighted" else None
@@ -88,12 +91,14 @@ class WindowBatcher:
             return torch.multinomial(self.weights, self.num_samples, replacement=True, generator=self.generator)
         return torch.randperm(self.num_samples, generator=self.generator)
 
-    def gather(self, idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Windows and labels of the given sample indices (on self.device)."""
-        starts = self.t[idx]
-        return self.features[starts[:, None] + self.offsets], self.labels[idx]
+    def gather(self, idx: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Windows, attributes (if any) and labels of the given sample indices (on self.device)."""
+        windows = self.features[self.t[idx][:, None] + self.offsets]
+        if self.attributes is None:
+            return windows, self.labels[idx]
+        return windows, self.attributes[idx], self.labels[idx]
 
-    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, ...]]:
         order = self._epoch_order().to(self.device)
         for i in range(len(self)):
             yield self.gather(order[i * self.batch_size : (i + 1) * self.batch_size])

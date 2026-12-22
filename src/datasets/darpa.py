@@ -36,6 +36,8 @@ class DARPADataset(AttackDataset):
     dataset_name = "darpa"
     data_folder = "darpa"
     num_attack_phases = 5
+    PORT_ATTRIBUTES = {"sadmind_port": (111, 111), "telnet_port": (23, 23),
+                       "privileged_port": (0, 1023), "non_privileged_port": (1024, 65535)}
 
     # https://archive.ll.mit.edu/ideval/data/2000/LLS_DDOS_1.0.html
     download_urls = {
@@ -109,141 +111,32 @@ class DARPADataset(AttackDataset):
         label_darpa_flows(flows_dir=self.flows_dir, out_dir=self.data_scenario_path, overwrite=True)
 
     # ------------------------------------------------------------------
-    # Symbolic representation (DeepProbLog / DeepLog), revisited in step 2
+    # Context of the flows for the logic programs
     # ------------------------------------------------------------------
 
-    def _to_deepproblog(self):
-        """Convert dataset to DeepProbLog compatible format."""
-        print("Building DARPA 2000 dataset with multi-step logic...")
-        data = []
-
-        # DARPA specific
-        flags_map = {}
-        for i in range(1, self.num_attack_phases+1):
-            key = f"phase{i}"
-            flags_map[key] = [1 if j < i else 0 for j in range(1, self.num_attack_phases)]
-
-        # Running history
-        attacker_phase_history = defaultdict(set)  # attacker_ip -> set of phases seen so far
-        compromised_flag = False
-
-        # Sort temporally
-        times = self.logic_features["start_time"].astype(float)
-        time_order = np.argsort(times)
-
-        for sorted_i in time_order:
-            # Load logic features
-            src_ip = self.logic_features["src_ip"][sorted_i]
-            dst_ip = self.logic_features["dst_ip"][sorted_i]
-            dport = self.logic_features["dport"][sorted_i]
-
-            prot_map = {"icmp": 1, "tcp": 6, "udp": 17}
-            protocol = str(self.logic_features["proto"][sorted_i])
-            protocol = prot_map.get(protocol, 0) # default to 0 if unknown
-
-            local_orig = str(self.logic_features["local_orig"][sorted_i]) # T or F
-            local_resp = str(self.logic_features["local_resp"][sorted_i]) # T or F
-            local_orig = 1 if local_orig == "T" else 0
-            local_resp = 1 if local_resp == "T" else 0
-
-            # Determine label
-            curr_phase = self.labels[sorted_i]
-            if curr_phase == 0:
-                label = "benign"
+    def _phase_flags(self) -> np.ndarray:
+        """
+        As the original pipeline (FlowDPLDataset in flow_datasets.py): the phases of the earlier
+        flows from the source or the destination, without the flow's own phase (phases 1-4). Once
+        a phase 4 flow has occurred the network counts as compromised: every phase is seen, for
+        every later flow that is not phase 4.
+        """
+        source, destination = self.logic_features["src_ip"], self.logic_features["dst_ip"]
+        last = self.num_attack_phases
+        seen = defaultdict(set)  # ip -> phases of its earlier attack flows
+        compromised = False
+        flags = np.zeros((len(self), last + 1), dtype=bool)  # by phase number
+        for i in self._time_order():
+            phase = int(self.labels[i])
+            if compromised and phase != last - 1:
+                flags[i, 1:last] = True
             else:
-                label = f"phase{curr_phase}"
-            
-            print(f"Processing flow {sorted_i}/{len(self)}: src={src_ip}, dst={dst_ip}, dport={dport}, protocol={protocol}, local_orig={local_orig}, local_resp={local_resp}, phase={curr_phase}, label={label}", end="\r")
-
-            # Phase flags based on history
-            src_history = attacker_phase_history[src_ip]
-            dst_history = attacker_phase_history[dst_ip]
-            history = src_history.union(dst_history)
-
-            flags = {
-                p: int(p in history)
-                for p in range(1, self.num_attack_phases) # flags for phases 1 to 4
-            }
-
-            # Attack phases should not have their own flag set
-            if curr_phase != 0 and curr_phase != self.num_attack_phases: 
-                flags[curr_phase] = 0
-            
-            # If already compromised, and not phase 4, set all flags
-            if compromised_flag and curr_phase != (self.num_attack_phases - 1): 
-                flags = {p: 1 for p in range(1, self.num_attack_phases)} 
-
-            # Sanity check
-            if curr_phase != 0:
-                expected_flags = flags_map.get(label, [0 for _ in range(1, self.num_attack_phases)])
-                curr_flags = [flags.get(p, 0) for p in range(1, self.num_attack_phases)]
-                if curr_flags != expected_flags:
-                    raise ValueError(f"Sanity check failed for flow with label {label}: expected {expected_flags}, got {flags}!")
-
-            # Store data
-            data.append({
-                "dpl_index": int(sorted_i),
-                "orig_index": int(self.logic_features["orig_index"][sorted_i]),
-                "phase": int(curr_phase),
-                "label": label,
-                "flags": flags,
-                "local_orig": local_orig,
-                "local_resp": local_resp,
-                "dport": dport,
-                "protocol": protocol,
-            })
-
-            # Update history
-            attacker_phase_history[src_ip].add(curr_phase)
-
-            if curr_phase == (self.num_attack_phases - 1):  # phase4
-                compromised_flag = True
-
-        print()
-
-        # Restore original shuffled order
-        data_sorted = data
-        data = [None] * len(data_sorted)
-        for new_pos, original_pos in enumerate(time_order):
-            data[original_pos] = data_sorted[new_pos]
-
-        self.data = data
-
-        print(f"[✓] Converted dataset into DeepProbLog compatible processing with {len(self.data)} samples.")
-    
-
-    def to_query(self, i):
-        # TODO(step 2): revisit together with the DeepLog port.
-        from deepproblog.query import Query
-        from problog.logic import Constant, Term
-
-        ex = self.data[i]
-        flags = ex["flags"]
-
-        X = Term("X")
-
-        sub = {
-            X: Term("tensor", Term(self.split_name, Constant(i)))
-        }
-
-        query_term = Term(
-            "multi_step",
-            X,
-            Constant(flags.get(1, 0)),
-            Constant(flags.get(2, 0)),
-            Constant(flags.get(3, 0)),
-            Constant(flags.get(4, 0)),
-            Constant(ex["local_orig"]),
-            Constant(ex["local_resp"]),
-            Constant(ex["dport"]),
-            Constant(ex["protocol"]),
-            Term(ex["label"]),
-        )
-
-        q = Query(query=query_term, substitution=sub, p=1.0)
-
-        if self.save_queries:
-            self._query_buffer.append(str(q))
-
-        return q
-
+                flags[i, list(seen[source[i]] | seen[destination[i]])] = True
+                if phase != last:
+                    flags[i, phase] = False
+            if phase != 0:
+                if flags[i, 1:last].tolist() != [p < phase for p in range(1, last)]:
+                    raise ValueError(f"Window {i} of phase {phase}: seen phases {flags[i, 1:last]} do not precede it")
+                seen[source[i]].add(phase)
+                compromised = compromised or phase == last - 1
+        return flags[:, 1:last]

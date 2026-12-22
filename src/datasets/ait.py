@@ -79,6 +79,7 @@ class AITDataset(AttackDataset):
     dataset_name = "ait"
     data_folder = "ait"
     num_attack_phases = 4
+    PORT_ATTRIBUTES = {"dns_port": (53, 53), "http_port": (80, 80), "https_port": (443, 443)}
 
     # 2: captures concatenated in first-packet order, stable sorts with the tie reference
     # 3: behavioral features computed in the original order of equal-time flows, Zeek with -D
@@ -299,137 +300,25 @@ class AITDataset(AttackDataset):
         return df
 
     # ------------------------------------------------------------------
-    # Symbolic representation (DeepProbLog / DeepLog), revisited in step 2
+    # Context of the flows for the logic programs
     # ------------------------------------------------------------------
 
-    def _to_deepproblog(self):
-        print("Converting dataset into DeepLog compatible processing...")
-        data = []
-
-        # AIT specific
-        flags_map = {}
-        for i in range(1, self.num_attack_phases+1):
-            key = f"phase{i}"
-            flags_map[key] = [1 if j < i else 0 for j in range(1, self.num_attack_phases)]
-
-        # Running history
-        attacker_phase_history = defaultdict(set)  # attacker_ip -> set of phases seen so far
-
-        # Sort temporally
-        times = self.logic_features["start_time"].astype(float)
-        time_order = np.argsort(times)
-
-        for sorted_i in time_order:
-
-            # Load logic features
-            src_ip = self.logic_features["src_ip"][sorted_i]
-            dst_ip = self.logic_features["dst_ip"][sorted_i]
-            dport = self.logic_features["dport"][sorted_i]
-
-            prot_map = {"icmp": 1, "tcp": 6, "udp": 17}
-            protocol = str(self.logic_features["proto"][sorted_i])
-            protocol = prot_map.get(protocol, 0) # default to 0 if unknown
-
-            local_orig = str(self.logic_features["local_orig"][sorted_i]) # T or F
-            local_resp = str(self.logic_features["local_resp"][sorted_i]) # T or F
-            local_orig = 1 if local_orig == "T" else 0
-            local_resp = 1 if local_resp == "T" else 0
-
-            # Determine label
-            curr_phase = self.labels[sorted_i]
-            if curr_phase == 0:
-                label = "benign"
-            else:
-                label = f"phase{curr_phase}"
-
-            print(f"Processing flow {sorted_i}/{len(self)}: src={src_ip}, dst={dst_ip}, dport={dport}, protocol={protocol}, phase={curr_phase}, label={label}", end="\r")
-
-            # Phase flags based on history
-            src_history = attacker_phase_history[src_ip]
-            dst_history = attacker_phase_history[dst_ip]
-            history = src_history.union(dst_history)
-
-            if curr_phase == 0:
-                flags = {
-                    p: int(p in history)
-                    for p in range(1, self.num_attack_phases)
-                }
-            else:
-                flags = {
-                    p: 1 if p < curr_phase else 0
-                    for p in range(1, self.num_attack_phases)
-                }
-            
-            # Sanity check
-            if curr_phase != 0:
-                expected_flags = flags_map.get(label, [0 for _ in range(1, self.num_attack_phases)])
-                curr_flags = [flags.get(p, 0) for p in range(1, self.num_attack_phases)]
-                if curr_flags != expected_flags:
-                    raise ValueError(f"Sanity check failed for flow with label {label}: expected {expected_flags}, got {curr_flags}")
-
-            # Store data
-            data.append({
-                "dpl_index": int(sorted_i),
-                "orig_index": int(self.logic_features["orig_index"][sorted_i]),
-                "phase": int(curr_phase),
-                "label": label,
-                "flags": flags,
-                "local_orig": local_orig,
-                "local_resp": local_resp,
-                "dport": dport,
-                "protocol": protocol,
-            })
-
-            # Update history
-            if curr_phase != 0:
-                attacker_phase_history[src_ip].add(curr_phase)
-
-            if curr_phase == 2:
-                attacker_phase_history[src_ip].add(1)
-
-        print()
-
-        # Restore original shuffled order
-        data_sorted = data
-        data = [None] * len(data_sorted)
-        for new_pos, original_pos in enumerate(time_order):
-            data[original_pos] = data_sorted[new_pos]
-
-        self.data = data
-
-        print(f"[✓] Converted dataset into DeepProbLog compatible processing with {len(self.data)} samples.")
-
-
-    def to_query(self, i):
-        # TODO(step 2): revisit together with the DeepLog port.
-        from deepproblog.query import Query
-        from problog.logic import Constant, Term
-
-        ex = self.data[i]
-        flags = ex["flags"]
-
-        X = Term("X")
-
-        sub = {
-            X: Term("tensor", Term(self.split_name, Constant(i)))
-        }
-
-        query_term = Term(
-            "multi_step",
-            X,
-            Constant(flags.get(1, 0)),
-            Constant(flags.get(2, 0)),
-            Constant(flags.get(3, 0)),
-            Constant(ex["local_orig"]),
-            Constant(ex["local_resp"]),
-            Constant(ex["dport"]),
-            Constant(ex["protocol"]),
-            Term(ex["label"]),
-        )
-
-        q = Query(query=query_term, substitution=sub, p=1.0)
-
-        if self.save_queries:
-            self._query_buffer.append(str(q))
-
-        return q
+    def _phase_flags(self) -> np.ndarray:
+        """
+        As the original pipeline (FlowDPLDataset in flow_datasets.py). Benign flow: the phases of
+        the earlier attack flows from its source or its destination. Attack flow: the phases
+        before its own, from its label.
+        """
+        source, destination = self.logic_features["src_ip"], self.logic_features["dst_ip"]
+        seen = defaultdict(set)  # ip -> phases of its earlier attack flows
+        flags = np.zeros((len(self), self.num_attack_phases + 1), dtype=bool)  # by phase number
+        for i in self._time_order():
+            phase = int(self.labels[i])
+            if phase == 0:
+                flags[i, list(seen[source[i]] | seen[destination[i]])] = True
+                continue
+            flags[i, 1:phase] = True
+            seen[source[i]].add(phase)
+            if phase == 2:  # the source of a phase 2 flow also counts as seen in phase 1
+                seen[source[i]].add(1)
+        return flags[:, 1 : self.num_attack_phases]

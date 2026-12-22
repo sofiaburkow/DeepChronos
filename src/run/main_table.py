@@ -1,5 +1,5 @@
 """
-Runs of the paper's main table (step 1: neural baselines) and their summary.
+Runs of the paper's main table (LSTM baselines and DeepChronos) and their summary.
 
     # train: every (dataset, model, seed), `--jobs` runs in parallel
     uv run python -m src.run.main_table run --jobs 4 --device mps
@@ -41,6 +41,7 @@ from typing import Optional
 import pandas as pd
 
 from src.evaluation.report import aggregate_runs
+from src.models import DEEPCHRONOS_MODELS, NEURAL_MODELS
 from src.run.train_and_test import checkpoint_dir
 from src.utils.checkpoints import load_checkpoint
 from src.utils.locks import FileLock
@@ -49,7 +50,8 @@ from src.utils.variables import DEFAULT_EXPERIMENTS_FOLDER, PATH_REPO
 
 
 DATASETS = ("ait", "darpa")
-MODELS = ("lstm_multiclass", "lstm_ensemble")
+TABLES = {"lstm_baselines": NEURAL_MODELS, "deepchronos": DEEPCHRONOS_MODELS}  # file in reports/ -> its models
+MODELS = NEURAL_MODELS + DEEPCHRONOS_MODELS
 SEEDS = (123, 124, 125, 126, 127)
 STUDY = "main_table"
 LOG_DIR = PATH_REPO / "logs" / STUDY
@@ -59,6 +61,7 @@ PAPER_REPORTS = {"ait": ("aitv2", "santos"), "darpa": ("darpa2000", "s1_inside")
 PAPER_NAMES = {
     "lstm_multiclass": "multiclass_basefeatures_w{w}_fulldata_0.001lr",
     "lstm_ensemble": "ensemble_basefeatures_w{w}_fulldata_0.001lr",
+    **{m: m.replace("deepchronos", "{dataset}") + "_base_w{w}_full_0.001lr" for m in DEEPCHRONOS_MODELS},
 }
 
 
@@ -72,8 +75,11 @@ def runner_lock(experiment_dir: Path) -> FileLock:
 
 
 def table_runs(args):
-    """(label, name, output folder, dataset, model, seed) of every selected run of the table."""
-    for dataset, model, seed in product(args.datasets, args.models, args.seeds):
+    """
+    (label, name, output folder, dataset, model, seed) of every selected run of the table. All the
+    models of a seed come first, so that the partial results of a stopped table compare them.
+    """
+    for dataset, seed, model in product(args.datasets, args.seeds, args.models):
         name = f"{model}_base_w{DEFAULT_WINDOW[dataset]}_seed{seed}"
         yield f"{dataset}/{name}", name, run_dir(args.experiment_dir, dataset, model), dataset, model, seed
 
@@ -208,10 +214,17 @@ def status(args):
 
 
 def summarize(args):
+    for table, models in TABLES.items():
+        if selected := [m for m in args.models if m in models]:
+            summarize_table(args, table, selected)
+
+
+def summarize_table(args, name: str, models: list[str]):
+    """Mean and standard deviation over the finished seeds, next to the paper's, in reports/main_table/<name>.csv."""
     tables = []
     for dataset in args.datasets:
         runs = {}
-        for model in args.models:
+        for model in models:
             files = sorted(f for f in (run_dir(args.experiment_dir, dataset, model) / "metrics").glob("*.json")
                            if not f.name.startswith("."))  # not the temporary file of an interrupted write
             if files:
@@ -224,17 +237,20 @@ def summarize(args):
 
         original, scenario = PAPER_REPORTS[dataset]
         paper = pd.read_csv(PATH_REPO / "reports" / original / scenario / "logic_study" / "avg_metrics.csv")
-        rename = {PAPER_NAMES[m].format(w=DEFAULT_WINDOW[dataset]): m for m in runs}
+        rename = {PAPER_NAMES[m].format(dataset=dataset, w=DEFAULT_WINDOW[dataset]): m for m in runs}
         paper = paper[paper["Model"].isin(rename)].assign(Model=lambda d: d["Model"].map(rename))
         paper.insert(0, "Dataset", dataset)
         paper.insert(2, "Source", "paper")
         tables += [ours, paper]
 
+    if not tables:
+        print(f"{name}: no finished run")
+        return
     table = pd.concat(tables, ignore_index=True).sort_values(["Dataset", "Model", "Source"])
     columns = ["Dataset", "Model", "Source", "Runs", "Macro F1", "Macro F1 Std", "False Alarm Rate",
                "Detection Rate", "Causal Rate", "Regression Rate"]
     table = table[[c for c in columns if c in table.columns]]
-    out = PATH_REPO / "reports" / STUDY / "lstm_baselines.csv"
+    out = PATH_REPO / "reports" / STUDY / f"{name}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
     table.to_csv(out, index=False)
     with pd.option_context("display.width", 200, "display.max_columns", 20, "display.float_format", "{:.4f}".format):

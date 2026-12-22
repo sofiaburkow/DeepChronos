@@ -1,0 +1,46 @@
+# DeepChronos on AIT-LDS V2, temporal and context logic (T+R).
+# Port of src/deepproblog/models/ait_temp_context.pl: the same rules, with the attributes of the
+# flow as tensors instead of arguments, so that one circuit serves every flow. The rule weights
+# t(1.0) of the original are left out: they never moved from 1 in training.
+#   X: the window, input of the LSTM.
+#   C: the context, 0/1 attributes of the last flow of the window (AttackDataset.attributes).
+
+nn(net1, [X], Z, [benign, malicious]) :: event(X, Z).
+
+# Phases already seen for the source or the destination of the flow
+flow(C, phase1_seen) :: seen(C, phase1).
+flow(C, phase2_seen) :: seen(C, phase2).
+flow(C, phase3_seen) :: seen(C, phase3).
+
+# Attributes of the flow
+flow(C, home_orig) :: home_orig(C).
+flow(C, home_resp) :: home_resp(C).
+flow(C, tcp) :: tcp_proto(C).
+flow(C, dns_port) :: dns_port(C).
+flow(C, http_port) :: http_port(C).
+flow(C, https_port) :: https_port(C).
+
+int_to_int(C) :- home_orig(C), home_resp(C).
+
+attack_phase(phase1).
+attack_phase(phase2).
+attack_phase(phase3).
+attack_phase(phase4).
+
+next_attack_phase(C, phase1) :- not(seen(C, phase1)), not(seen(C, phase2)), not(seen(C, phase3)).
+next_attack_phase(C, phase2) :- seen(C, phase1), not(seen(C, phase2)), not(seen(C, phase3)).
+next_attack_phase(C, phase3) :- seen(C, phase1), seen(C, phase2), not(seen(C, phase3)).
+next_attack_phase(C, phase4) :- seen(C, phase1), seen(C, phase2), seen(C, phase3).
+
+phase_rule(C, phase1) :- int_to_int(C), dns_port(C).
+phase_rule(C, phase2) :- int_to_int(C), tcp_proto(C).
+phase_rule(C, phase3) :- int_to_int(C), https_port(C).
+phase_rule(C, phase4) :- int_to_int(C), tcp_proto(C), (http_port(C) ; https_port(C)).
+
+multi_step(X, C, NextPhase) :-
+    next_attack_phase(C, NextPhase),
+    phase_rule(C, NextPhase),
+    event(X, malicious).
+
+multi_step(X, C, benign) :-
+    not((attack_phase(NextPhase), multi_step(X, C, NextPhase))).
