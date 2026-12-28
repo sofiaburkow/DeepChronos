@@ -46,12 +46,9 @@ def load(dataset: str, split: str):
     return get_dataset_class(dataset)(scenario=scenario, split=split, window_size=window, data_mode="deeplog")
 
 
-@pytest.mark.parametrize("split", ["train", "test"])
-@pytest.mark.parametrize("dataset", ["darpa", "ait"])
-def test_attributes_are_those_of_the_original_runs(dataset, split):
-    path = original_dir(dataset) / "cache" / f"{dataset}_temp_context_w{CASES[dataset][1]}_full_{split}.pkl"
-    original = pickle.loads(path.read_bytes())  # list of dicts, one per window
-    data = load(dataset, split)
+def check_attributes(data, cache: Path):
+    """The attributes of every flow equal those that the original code cached (a list of dicts, one per window)."""
+    original = pickle.loads(cache.read_bytes())
     assert len(original) == len(data)
     np.testing.assert_array_equal(data.labels.numpy(), [d["phase"] for d in original])
 
@@ -80,6 +77,29 @@ def saved_answers(folder: Path, run: str) -> tuple[list[str], np.ndarray]:
     return [r["predicted"] for r in records], np.array([number(r["confidence"]) for r in records])
 
 
+def check_saved_answers(model, data, folder: Path, run: str, device):
+    """With the network of a saved run, `model` gives the class and the probability saved for every test flow."""
+    with zipfile.ZipFile(folder / "models" / f"{run}.pth") as archive:
+        state = torch.load(io.BytesIO(archive.read("net1")), map_location="cpu")["model_state_dict"]
+    model.network.load_state_dict(state)
+    parts = []
+    with torch.no_grad():
+        for windows, attributes, _ in WindowBatcher(data, 1024, device):
+            parts.append(model(windows, attributes).cpu())
+    probabilities, predicted = torch.cat(parts).max(dim=1)
+    names, confidence = saved_answers(folder, run)
+    assert [data.class_names[c] for c in predicted] == names, run
+    # the original saved some probabilities rounded to 4 digits
+    np.testing.assert_allclose(probabilities.numpy(), confidence, rtol=0, atol=1e-4, err_msg=run)
+
+
+@pytest.mark.parametrize("split", ["train", "test"])
+@pytest.mark.parametrize("dataset", ["darpa", "ait"])
+def test_attributes_are_those_of_the_original_runs(dataset, split):
+    cache = original_dir(dataset) / "cache" / f"{dataset}_temp_context_w{CASES[dataset][1]}_full_{split}.pkl"
+    check_attributes(load(dataset, split), cache)
+
+
 @pytest.mark.parametrize("logic", LOGICS)
 @pytest.mark.parametrize("dataset", ["darpa", "ait"])
 def test_paper_networks_give_the_saved_answers(dataset, logic):
@@ -93,15 +113,4 @@ def test_paper_networks_give_the_saved_answers(dataset, logic):
                   if (folder / "errors" / f"{f.stem}.json").exists())
     assert len(runs) >= 6
     for run in runs:
-        with zipfile.ZipFile(folder / "models" / f"{run}.pth") as archive:
-            state = torch.load(io.BytesIO(archive.read("net1")), map_location="cpu")["model_state_dict"]
-        model.network.load_state_dict(state)
-        parts = []
-        with torch.no_grad():
-            for windows, attributes, _ in WindowBatcher(data, 1024, device):
-                parts.append(model(windows, attributes).cpu())
-        probabilities, predicted = torch.cat(parts).max(dim=1)
-        names, confidence = saved_answers(folder, run)
-        assert [data.class_names[c] for c in predicted] == names, run
-        # the original saved some probabilities rounded to 4 digits
-        np.testing.assert_allclose(probabilities.numpy(), confidence, rtol=0, atol=1e-4, err_msg=run)
+        check_saved_answers(model, data, folder, run, device)

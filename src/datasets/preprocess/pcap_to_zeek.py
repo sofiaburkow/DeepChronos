@@ -1,4 +1,4 @@
-import argparse
+import gzip
 import re
 import shutil
 import subprocess
@@ -29,44 +29,109 @@ def zeek_version() -> tuple[int, ...]:
     return version
 
 
-def run_zeek(pcap_path: Path, output_dir: Path, output_name: str):
+def run_zeek(pcaps: Path | list[Path], output_dir: Path, output_name: str, dns_name: str | None = None):
     """
-    Run Zeek on a PCAP file and store only conn.log
-    as <output_name> in output_dir.
+    Run Zeek on a pcap, or on several read one after the other in the given order, and store
+    conn.log as <output_name> in output_dir. With dns_name, dns.log is stored too, compressed.
+
+    Several pcaps reach Zeek through a pipe (mergecap -a), so their concatenation is not written.
 
     -D sets Zeek's random seeds to zero, so that a run gives the same conn.log every time: the
     connection uids are random otherwise, and so is the order of the connections still open
     at the end of the trace (written last, in hash table order). The rows are the same.
     """
-
-    pcap_path = pcap_path.resolve()
+    pcaps = [Path(p).resolve() for p in (pcaps if isinstance(pcaps, list) else [pcaps])]
     output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    zeek = ["zeek", "-D", "-Cr", str(pcaps[0]) if len(pcaps) == 1 else "-", str(ZEEK_COMPAT_SCRIPT)]
 
-    print(f"[+] Processing {pcap_path.name} with Zeek {'.'.join(map(str, zeek_version()))}")
+    print(f"[+] {output_name}: Zeek {'.'.join(map(str, zeek_version()))} on {', '.join(p.name for p in pcaps)}")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir_path = Path(tmpdir)
 
-        subprocess.run(
-            ["zeek", "-D", "-Cr", str(pcap_path), str(ZEEK_COMPAT_SCRIPT)],
-            cwd=tmpdir_path,
-            check=True,
-        )
+        if len(pcaps) == 1:
+            subprocess.run(zeek, cwd=tmpdir_path, check=True)
+        else:
+            if shutil.which("mergecap") is None:
+                raise RuntimeError(
+                    "mergecap was not found in PATH. Install the Wireshark CLI tools, e.g. "
+                    "`brew install wireshark` or `apt install wireshark-common`."
+                )
+            concatenate = ["mergecap", "-a", "-F", "pcap", "-w", "-", *map(str, pcaps)]
+            with subprocess.Popen(concatenate, stdout=subprocess.PIPE) as source:
+                subprocess.run(zeek, cwd=tmpdir_path, check=True, stdin=source.stdout)
+            if source.returncode != 0:
+                raise subprocess.CalledProcessError(source.returncode, concatenate)
 
         tmp_conn = tmpdir_path / "conn.log"
 
         if not tmp_conn.exists():
-            raise FileNotFoundError(f"conn.log not generated for {pcap_path.name}")
+            raise FileNotFoundError(f"conn.log not generated for {pcaps[0].name}")
 
+        if dns_name is not None and (tmpdir_path / "dns.log").exists():
+            def compress(dst):
+                with open(tmpdir_path / "dns.log", "rb") as log, gzip.open(dst, "wb") as out:
+                    shutil.copyfileobj(log, out)
+            replace_atomically(output_dir / dns_name, compress)
+        # Last: conn.log marks the pcaps done
         replace_atomically(output_dir / output_name, lambda dst: shutil.move(tmp_conn, dst))
+
+
+def run_zeek_on_recordings(recordings: list[list[Path]], output_dir: Path, output_name: str, dns_name: str | None = None):
+    """
+    Run Zeek on each recording (the captures of one tcpdump) on its own and store their logs as one.
+
+    Zeek's clock never goes back. When two recordings overlap in time and are read one after the
+    other, the packets of the second one are in the past until the first one ends: Zeek closes
+    their connections at once and logs every retransmission as a new flow.
+    """
+    if len(recordings) == 1:
+        return run_zeek(recordings[0], output_dir, output_name, dns_name=dns_name)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for n, pcaps in enumerate(recordings, start=1):
+            run_zeek(pcaps, tmp, f"{n}_conn.log", dns_name=f"{n}_dns.log.gz" if dns_name else None)
+        logs = {n: tmp / f"{n}_dns.log.gz" for n in range(1, len(recordings) + 1)}
+        logs = {n: log for n, log in logs.items() if log.exists()}
+        if logs:
+            replace_atomically(output_dir / dns_name, lambda dst: _join_logs(logs, dst, gzip.open))
+        # Last: conn.log marks the pcaps done
+        logs = {n: tmp / f"{n}_conn.log" for n in range(1, len(recordings) + 1)}
+        replace_atomically(output_dir / output_name, lambda dst: _join_logs(logs, dst, open))
+
+
+def _join_logs(logs: dict[int, Path], destination: Path, open_log):
+    """
+    The rows of the Zeek logs of each recording (by its number) under one header. Runs with -D give
+    the same uids, so those of the second recording get the suffix _2, and so on.
+    """
+    with open_log(destination, "wt") as out:
+        for n, log in logs.items():
+            with open_log(log, "rt") as rows:
+                for line in rows:
+                    if line.startswith("#"):
+                        if line.startswith("#fields"):
+                            names = line.rstrip("\n").split("\t")[1:]
+                            uid_columns = [names.index(name) for name in ("uid", "tunnel_parents") if name in names]
+                        if n == min(logs) and not line.startswith("#close"):
+                            out.write(line)
+                        continue
+                    if n > 1:
+                        values = line.rstrip("\n").split("\t")
+                        for column in uid_columns:
+                            if values[column] not in ("-", "(empty)"):
+                                values[column] = ",".join(f"{uid}_{n}" for uid in values[column].split(","))
+                        line = "\t".join(values) + "\n"
+                    out.write(line)
 
 
 def process_darpa(raw_dir, zeek_dir):
     full_pcaps = list(raw_dir.glob("LLS_DDOS_*.dump"))
     if full_pcaps:
         run_zeek(
-            pcap_path=full_pcaps[0],
+            pcaps=full_pcaps[0],
             output_dir=zeek_dir,
             output_name="all_conn.log",
         )
@@ -78,52 +143,7 @@ def process_darpa(raw_dir, zeek_dir):
         parts = pcap.name.split("-")
         phase_number = parts[1]
         run_zeek(
-            pcap_path=pcap,
+            pcaps=pcap,
             output_dir=zeek_dir,
             output_name=f"phase{phase_number}_conn.log",
         )
-
-
-def process_ait(raw_dir, zeek_dir):
-    pcaps = list(raw_dir.glob("log_*.pcap"))
-    for pcap in pcaps:
-        run_zeek(
-            pcap_path=pcap,
-            output_dir=zeek_dir,
-            output_name=f"{pcap.stem}_conn.log",
-        )
-
-
-def main(dataset: str, scenario: str):
-    zeek_dir = Path(f"data/interim/{dataset}/{scenario}/zeek_logs")
-
-    if dataset == "darpa2000":
-        raw_dir = Path(f"data/raw/{dataset}/{scenario}")
-        if not raw_dir.exists():
-            raise FileNotFoundError(f"{raw_dir} does not exist")
-        
-        process_darpa(raw_dir, zeek_dir)
-
-    elif dataset == "aitv2":
-        raw_dir = Path(f"data/raw/{dataset}/{scenario}/pcaps")
-        if not raw_dir.exists():
-            raise FileNotFoundError(f"{raw_dir} does not exist")
-        
-        process_ait(raw_dir, zeek_dir)
-
-    else:
-        raise ValueError(f"Unsupported dataset: {dataset}")
-
-
-if __name__ == "__main__":
-    # uv run python -m src.flow_processing.pcap_to_zeek --dataset aitv2 --scenario santos
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", type=str, default="darpa2000")
-    parser.add_argument("--scenario", type=str, default="s1_inside")
-    args = parser.parse_args()
-
-    main(
-        dataset=args.dataset, 
-        scenario=args.scenario
-    )

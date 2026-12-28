@@ -2,19 +2,27 @@
 AIT Log Data Set V2 (AIT-LDS V2) implementation.
 
 Each scenario (e.g. santos, fox) provides pcaps per sensor host and labeled netflows.
-Processing reproduces the original pipeline: one pcap per sensor host (captures concatenated
-in first-packet order, see preprocess/mergecap.py), src/flow_processing (Zeek, CSV, labels)
+Processing reproduces the original pipeline: Zeek on the captures of each sensor host (one after
+the other in first-packet order, see preprocess/captures.py), src/flow_processing (CSV, labels)
 followed by notebooks/data_processing/ait.ipynb (trim to the simulation period, remove
 duplicates, map labels to attack phases).
 
+attacker_0 has two recordings that overlap in time. In santos and fox, Zeek reads them one after the
+other, as in the paper's data. In the other scenarios it reads each on its own: one after the other,
+Zeek would log the traffic in both up to several times (see run_zeek_on_recordings).
+
 Flows with equal start times are ordered as in the original data when a reference is available
-for the scenario (santos), on any machine; see preprocess/legacy_order.py.
+for the scenario (santos and fox), on any machine; see preprocess/legacy_order.py.
 
 Download: https://zenodo.org/records/5789064 (pcaps) and https://zenodo.org/records/6610489 (netflows).
-To reuse local copies, place (or symlink) any of these in <data_root>/ait/<scenario>/raw/:
+The pcaps (7-27 GB per scenario) are not kept: the captures of one sensor host at a time are read
+from the archive on Zenodo, given to Zeek and deleted. What stays is the Zeek logs (about 100 MB).
+To use local copies instead, place (or symlink) any of these in <data_root>/ait/<scenario>/raw/;
+they are never deleted, unless cleanup=True:
     <scenario>.zip, <scenario>_netflows.zip, or the extracted <scenario>/ directory.
 """
 
+import json
 import shutil
 import subprocess
 from collections import defaultdict
@@ -24,11 +32,11 @@ import numpy as np
 import pandas as pd
 
 from src.datasets.base import AttackDataset, logger
+from src.datasets.preprocess.captures import CaptureArchive, capture_files_by_host
 from src.datasets.preprocess.label_flows import label_ait_flows
-from src.datasets.preprocess.mergecap import assemble_host_pcaps, assembly_is_current
-from src.datasets.preprocess.pcap_to_zeek import process_ait
+from src.datasets.preprocess.pcap_to_zeek import run_zeek_on_recordings
 from src.datasets.preprocess.zeek_conn_to_csv import zeek_to_csv_ait
-from src.utils.locks import replace_atomically
+from src.utils.locks import replace_atomically, write_text_atomically
 
 
 # Mapping of AIT netflow labels to the attack phases of the paper (from ait.ipynb).
@@ -85,6 +93,10 @@ class AITDataset(AttackDataset):
     # 3: behavioral features computed in the original order of equal-time flows, Zeek with -D
     PIPELINE_VERSION = 3
 
+    # Version of the Zeek logs. They need the captures again (hours of download), so a new
+    # PIPELINE_VERSION keeps them; bump this one when the logs themselves must change.
+    LOGS_VERSION = 1
+
     download_urls = {'fox': {
                                 'full_zip': 'https://zenodo.org/records/5789064/files/fox.zip',
                                 'netflows': 'https://zenodo.org/records/6610489/files/fox_netflows.zip',
@@ -120,6 +132,7 @@ class AITDataset(AttackDataset):
                     }
 
     VALID_SCENARIOS = list(download_urls.keys())
+    PAPER_SCENARIOS = ("santos", "fox")     # built exactly as the paper's data
 
     sensor_hosts = ["cloud_share", "inet-firewall", "internal_share", "intranet_server", "mail", "vpn", "webserver", "attacker_0"]
     netflow_files = ["tcp_complete.csv", "tcp_nocomplete.csv", "udp_complete.csv"]
@@ -187,25 +200,36 @@ class AITDataset(AttackDataset):
     # ------------------------------------------------------------------
 
     @property
-    def pcap_dir(self) -> Path:
-        return self.raw_path / "pcaps"
-
-    @property
     def netflows_dir(self) -> Path:
         return self.raw_path / "netflows"
 
-    def _pcaps_present(self) -> bool:
-        """One pcap per sensor host, assembled by the current version of preprocess/mergecap.py."""
-        return assembly_is_current(self.pcap_dir, self.sensor_hosts)
+    @property
+    def _captures_record(self) -> Path:
+        """The captures behind the Zeek logs, per sensor host in the order Zeek read them."""
+        return self.zeek_dir / "captures.json"
+
+    def _zeek_log(self, host: str) -> Path:
+        return self.zeek_dir / f"log_{host}_conn.log"
+
+    def _derived_outputs(self) -> list[Path]:
+        """Without the Zeek logs, which have their own version."""
+        return [self.flows_dir, self.interim_path / "labeled", self.labeled_flows_path,
+                self.behavioral_path, self.processed_path]
 
     def _netflows_present(self) -> bool:
         return all((self.netflows_dir / name).exists() for name in self.netflow_files)
 
     def _validate_raw_data(self) -> bool:
-        ok = self._pcaps_present() and self._netflows_present()
-        if not ok:
-            logger.info(f"[ait] Raw pcaps/netflows incomplete in {self.raw_path}")
-        return ok
+        """The netflows. The captures are read later, only for the sensor hosts without a Zeek log."""
+        return self._netflows_present()
+
+    def _download_dataset(self):
+        """Obtain the netflows, reusing a local archive when present."""
+        self.raw_path.mkdir(parents=True, exist_ok=True)
+        archive = self.raw_path / f"{self.scenario}_netflows.zip"
+        if not archive.exists():
+            _fetch(self.download_urls[self.scenario]["netflows"], archive)
+        _unzip(archive, self.netflows_dir)
 
     def _extracted_root(self):
         """Directory of the extracted full dataset (the one containing gather/), if any."""
@@ -214,30 +238,56 @@ class AITDataset(AttackDataset):
                 return candidate
         return None
 
-    def _download_dataset(self):
-        """Obtain pcaps and netflows, reusing local archives / extracted data when present."""
-        urls = self.download_urls[self.scenario]
-        self.raw_path.mkdir(parents=True, exist_ok=True)
+    # ------------------------------------------------------------------
+    # Captures -> Zeek logs, one sensor host at a time
+    # ------------------------------------------------------------------
 
-        if not self._netflows_present():
-            archive = self.raw_path / f"{self.scenario}_netflows.zip"
-            if not archive.exists():
-                _fetch(urls["netflows"], archive)
-            _unzip(archive, self.netflows_dir)
+    def _make_zeek_logs(self):
+        """
+        Zeek log of every sensor host that has none. Captures that are not on disk are read from the
+        archive, and deleted once Zeek has read them. If the process stops, the next one starts
+        from the last complete capture.
+        """
+        record = json.loads(self._captures_record.read_text()) if self._captures_record.exists() else {}
+        if record.get("version", self.LOGS_VERSION) != self.LOGS_VERSION:
+            shutil.rmtree(self.zeek_dir)
+            shutil.rmtree(self.flows_dir, ignore_errors=True)
+            record = {}
+        hosts = [host for host in self.sensor_hosts if not self._zeek_log(host).exists()]
+        if not hosts:
+            return
 
-        if not self._pcaps_present():
-            root = self._extracted_root()
-            if root is None:
-                archive = self.raw_path / f"{self.scenario}.zip"
-                if not archive.exists():
-                    _fetch(urls["full_zip"], archive)
-                _unzip(archive, self.raw_path / self.scenario)
-                root = self._extracted_root()
-                if root is None:
-                    raise RuntimeError(f"No gather/ directory found after extracting {archive}")
-            # One pcap per sensor host: its captures concatenated in first-packet order
-            self.pcap_dir.mkdir(parents=True, exist_ok=True)
-            assemble_host_pcaps(input_dir=root, output_dir=self.pcap_dir, hosts=self.sensor_hosts)
+        root = self._extracted_root()
+        if root is not None:        # local captures, already extracted: read in place
+            captures, temporary = capture_files_by_host(root), None
+        else:
+            local = self.raw_path / f"{self.scenario}.zip"
+            archive = CaptureArchive(local if local.exists() else self.download_urls[self.scenario]["full_zip"])
+            root = temporary = self.interim_path / "captures"
+        for host in hosts:
+            logger.info(f"[ait/{self.scenario}] {host}: captures -> Zeek log")
+            files = captures.get(host) if temporary is None else archive.extract_captures(host, temporary)
+            if not files:
+                raise FileNotFoundError(f"No captures of {host} under {root}/gather")
+            run_zeek_on_recordings(self._recordings(files), self.zeek_dir, self._zeek_log(host).name,
+                                   dns_name=f"log_{host}_dns.log.gz")
+            record = {"version": self.LOGS_VERSION, "hosts": record.get("hosts", {})}
+            record["hosts"][host] = [str(file.relative_to(root)) for file in files]
+            write_text_atomically(self._captures_record, json.dumps(record, indent=2))
+            if temporary is not None:
+                shutil.rmtree(temporary)
+
+    def _recordings(self, files: list[Path]) -> list[list[Path]]:
+        """
+        The captures of a host that Zeek reads one after the other. The captures in one folder follow
+        each other (one recording, cut at 1 GB); those of different folders are different recordings.
+        """
+        if self.scenario in self.PAPER_SCENARIOS:
+            return [files]
+        recordings = defaultdict(list)
+        for file in files:
+            recordings[file.parent].append(file)
+        return list(recordings.values())
 
     # ------------------------------------------------------------------
     # Preprocessing: pcaps -> labeled flows
@@ -247,11 +297,8 @@ class AITDataset(AttackDataset):
         labeled_dir = self.interim_path / "labeled"
         labeled_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. pcap -> Zeek conn.log (one per sensor host)
-        expected_logs = [self.zeek_dir / f"log_{host}_conn.log" for host in self.sensor_hosts]
-        if not all(p.exists() for p in expected_logs):
-            logger.info(f"[ait] Running Zeek on {self.pcap_dir}")
-            process_ait(self.pcap_dir, self.zeek_dir)
+        # 1. pcaps -> Zeek conn.log (one per sensor host)
+        self._make_zeek_logs()
 
         # 2. conn.log -> CSV (<host>_flows.csv)
         zeek_to_csv_ait(zeek_dir=self.zeek_dir, flows_dir=self.flows_dir, overwrite=False)
@@ -298,6 +345,23 @@ class AITDataset(AttackDataset):
         logger.info(f"[ait] Phase distribution: {df['phase'].value_counts().sort_index().to_dict()}")
         replace_atomically(self.labeled_flows_path, lambda tmp: df.to_csv(tmp, index=False))
         return df
+
+    def _clean_up_intermediate_files(self):
+        """
+        Delete what can be made again in minutes from the files that stay: the Zeek logs and the
+        archive of the netflows (about 100 MB). Local copies of the captures are deleted too;
+        of symlinks, only the link.
+        """
+        keep = {self.zeek_dir, self.raw_path / f"{self.scenario}_netflows.zip"}
+        for folder in (self.raw_path, self.interim_path):
+            for path in folder.iterdir() if folder.is_dir() else ():
+                if path in keep:
+                    continue
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                else:
+                    shutil.rmtree(path)
+                logger.info(f"[ait/{self.scenario}] Removed {path}")
 
     # ------------------------------------------------------------------
     # Context of the flows for the logic programs

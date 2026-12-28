@@ -29,10 +29,14 @@ docker run --rm --platform linux/amd64 -v <work>:/work -v <main>:/main:ro \
      python /tools/run_original_pipeline.py --main-src /main --work /work"
 ```
 
+The simulation period is the one of santos; for another scenario add `--sim-start` and `--sim-end`
+(`AITDataset.times`), e.g. `--sim-start '2022-01-15 00:00' --sim-end '2022-01-20 00:00'` for fox.
+
 For santos it prints the counts of `notebooks/data_processing/ait.ipynb`: 599243 flows,
 559329 in the simulation period, 352749 after removing duplicates, phases
 {0: 333964, 1: 12861, 2: 5670, 3: 26, 4: 228}. With these windows the paper's LSTM checkpoints
-reproduce their stored predictions exactly.
+reproduce their stored predictions exactly. For fox: 795824 flows, 727096 in the simulation
+period, 471234 after removing duplicates, phases {0: 400024, 1: 14678, 2: 56443, 3: 28, 4: 61}.
 
 ## 3. Reference
 

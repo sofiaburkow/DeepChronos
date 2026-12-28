@@ -118,7 +118,8 @@ class AttackDataset(Dataset, ABC):
             transform_pipeline: a fitted feature pipeline from another scenario (cross-scenario
                 experiments). If given, features are transformed with it and not cached.
             data_mode: "torch" (windows, labels) or "deeplog" (windows, attributes, labels).
-            cleanup: delete raw/ and interim/ after processing (keeps the labeled flows).
+            cleanup: delete raw/ and interim/ after processing (keeps the labeled flows; AIT also
+                keeps the Zeek logs and the archive of the netflows, to label the flows again).
         """
         if self.dataset_name is None:
             raise NotImplementedError("Subclass must set dataset_name")
