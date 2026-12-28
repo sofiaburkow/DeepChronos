@@ -3,6 +3,7 @@ Figures of the main table: confusion matrices, and predictions over time (tempor
 
     uv run python -m src.run.figures                  # every finished model, seed 123
     uv run python -m src.run.figures --seed 125 --datasets ait
+    uv run python -m src.run.figures --label_set corrected       # the runs on the corrected labels of AIT
 
 Same definitions and style as the paper's figures: the confusion matrix is src/evaluation/plots.py;
 the predictions over time are plot_temp_consistency of notebooks/experiments/logic_study.ipynb. A
@@ -13,8 +14,9 @@ figure shows one run. Like the notebook's, the figures over time show
     - every causal and regression violation (src/evaluation/temporal.py);
     - the number of wrong predictions (the notebook's "# Total violations") and of violations.
 
-Outputs, in reports/main_table/figures/<dataset>/: <model>_confusion.png, <model>_full_window.png
-and, for AIT, <model>_zoomed_in.png (the hour of the attack).
+Outputs, in reports/main_table/figures/<dataset>/, or <dataset>_corrected/ for the corrected labels:
+<model>_confusion.png, <model>_full_window.png and, for AIT, <model>_zoomed_in.png (the hour of the
+attack).
 """
 
 import argparse
@@ -32,6 +34,7 @@ from src.evaluation.plots import plot_confusion_matrix
 from src.evaluation.temporal import flow_start_times, phase_start_times, temporal_consistency
 from src.models import ALLOWED_MODELS
 from src.run.main_table import DATASETS, STUDY, run_dir
+from src.run.train_and_test import run_name
 from src.utils.settings import DEFAULT_SCENARIO, DEFAULT_WINDOW
 from src.utils.variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER, PATH_REPO
 
@@ -57,12 +60,12 @@ def confusion_matrix(y_true: np.ndarray, y_pred: np.ndarray, num_classes: int) -
     return matrix
 
 
-def load_flows(dataset: str) -> pd.DataFrame:
+def load_flows(dataset: str, label_set: str = "original") -> pd.DataFrame:
     """Phase, start and end time of every flow of the scenario, in time order."""
     cls = get_dataset_class(dataset)
     folder = DEFAULT_DATASETS_FOLDER / cls.data_folder / DEFAULT_SCENARIO[dataset]
     meta = pd.read_pickle(folder / "processed" / "flows_meta.pkl")
-    flows = pd.DataFrame({"phase": meta["phase"].to_numpy(), "start": flow_start_times(meta, dataset).to_numpy()})
+    flows = pd.DataFrame({"phase": meta[cls.LABEL_SETS[label_set]].to_numpy(), "start": flow_start_times(meta, dataset).to_numpy()})
     if "end_time_dt" in meta:
         flows["end"] = pd.to_datetime(meta["end_time_dt"], errors="coerce").to_numpy()
     return flows
@@ -136,20 +139,24 @@ def main():
     parser.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=DATASETS)
     parser.add_argument("--models", nargs="+", default=list(ALLOWED_MODELS), choices=ALLOWED_MODELS)
     parser.add_argument("--seed", type=int, default=123)
+    parser.add_argument("--label_set", default="original", choices=["original", "corrected"])
     parser.add_argument("--experiment_dir", type=Path, default=DEFAULT_EXPERIMENTS_FOLDER)
     parser.add_argument("--out_dir", type=Path, default=PATH_REPO / "reports" / STUDY / "figures")
     args = parser.parse_args()
     for dataset in args.datasets:
-        flows = load_flows(dataset)
+        if args.label_set not in get_dataset_class(dataset).LABEL_SETS:
+            continue
+        flows = load_flows(dataset, args.label_set)
+        folder = dataset if args.label_set == "original" else f"{dataset}_{args.label_set}"
         for model in args.models:
-            name = f"{model}_base_w{DEFAULT_WINDOW[dataset]}_seed{args.seed}"
+            name = run_name(model, DEFAULT_WINDOW[dataset], args.seed, label_set=args.label_set)
             path = run_dir(args.experiment_dir, dataset, model) / "predictions" / f"{name}.npz"
             if not path.exists():
                 print(f"skip {dataset}/{name} (not finished)")
                 continue
             run = np.load(path)
             draw_run(dataset, flows, run["flow_idx"], run["y_true"], run["y_pred"], TITLES[model],
-                     args.out_dir / dataset / model)
+                     args.out_dir / folder / model)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ for x, y in WindowBatcher(train, batch_size=64, device="cuda", sampling="weighte
 | raw data | `raw/` (DARPA: pcaps; AIT: netflows) | manual download and pcap assembly |
 | Zeek | `interim/zeek_logs/` | `flow_processing/pcap_to_zeek.py` |
 | flows CSV | `interim/flows/` | `flow_processing/zeek_conn_to_csv.py` |
-| labels | `all_flows_labeled.csv` | `flow_processing/label_flows.py` (+ `ait.ipynb` for AIT) |
+| labels | `all_flows_labeled.csv` | `flow_processing/label_flows.py` (+ `ait.ipynb` for AIT); the corrected labels are new |
 | behavioral features | `all_flows_behavioral.csv` | `feature_engineering/statistical_features.py` |
 | flow features | `processed/<group>/features.npy` | `feature_engineering/windowing.py` |
 | windows + split | `processed/w<w>/split_r0.7_s123.npz` | `feature_engineering/windowing.py` |
@@ -40,7 +40,7 @@ for x, y in WindowBatcher(train, batch_size=64, device="cuda", sampling="weighte
   scenario took between 30 and 75 minutes.
   To use local copies, place (or symlink) `<scenario>.zip`, `<scenario>_netflows.zip` or the extracted
   `<scenario>/` folder in `raw/`. They are not deleted unless `cleanup=True`, which keeps only the
-  Zeek logs, the archive of the netflows and the processed files.
+  Zeek logs, the archive of the netflows, the attacker's log and the processed files.
 - **Order of the AIT captures.** Zeek reads the captures of a sensor one after the other
   (`mergecap -a`), in the order of their first packet. `attacker_0` is special: it has two recordings
   that overlap in time, so the traffic in both must be counted once. A chronological merge would give
@@ -63,9 +63,69 @@ for x, y in WindowBatcher(train, batch_size=64, device="cuda", sampling="weighte
   `materialize_windows()` returns the original `[n, w, F]` layout (float32, which is what the
   original loader fed to the networks).
 - **Versions.** `build_info.json` records the `PIPELINE_VERSION` of the outputs. If a change
-  of the processing bumps it (AIT is at version 3), older outputs are deleted and rebuilt;
+  of the processing bumps it (AIT is at version 4), older outputs are deleted and rebuilt;
   downloads and the extracted raw data are kept, and so are the AIT Zeek logs, which have their
   own `LOGS_VERSION` (making them again needs the captures).
+
+## Original and corrected labels (AIT)
+
+Every AIT flow has two labels, in `all_flows_labeled.csv` and the files made from it:
+
+| Columns | Labels | Use |
+|---|---|---|
+| `label`, `phase` | original: the published netflows, as in the paper | `AITDataset(...)`, default |
+| `label_corrected`, `phase_corrected`, `label_evidence` | corrected: what the attacker did | `AITDataset(..., label_set="corrected")` |
+
+Both label sets have the same windows, features and train/test split (stratified by the original labels),
+so models trained or tested on either can be compared window by window.
+
+**Why.** The authors of AIT label the netflows by time: a TCP flow in the time window of an attack step gets the
+label of the step, unless a rule for normal traffic already caught it. The notebook, published with the
+netflows, does not check who sent the flow. Four things go wrong:
+
+1. *Scans called benign.* The authors leave out the flows that the attacker's machine sends into the
+   VPN. They have no label, and our pipeline writes benign for a flow without one.
+2. *Leak called benign.* The stolen files leave as DNS queries of the file server, through the firewall. Only
+   the copy that reaches the attacker is an attack (in shaw, all of them are).
+3. *Reverse shell and other steps called benign.* The last connection of the hacked server to the attacker,
+   the guesses of DNS names, the download of the cracking tool, and some of the commands.
+4. *Employees called attackers.* Everybody on the VPN has the address of the VPN server, so the web
+   traffic of the employees at home during a step gets its label.
+
+**How.** A flow is an attack if and only if the attacker sent it to the company, or caused it on a machine of the
+company. `label_evidence` says how we know it (`preprocess/corrected_labels.py`):
+
+| Evidence | The flow | Example (santos) |
+|---|---|---|
+| `leak_query` | carries a DNS query of the program that leaks the files | file server > company DNS, `3x6-...` |
+| `attacker_tunnel` | goes from the attacker's machine into its VPN connection | 10.9.0.6 > web server, port 443 |
+| `behind_vpn` | is the copy of such a flow at another sensor: same target, ports and protocol, within 2 s | VPN server > web server, port 443 |
+| `attacker_address` | has the attacker's own address | hacked server > attacker, port 16486 (reverse shell) |
+| `tool_download` | is the hacked server downloading the cracking tool from GitHub | hacked server > 140.82.121.4 |
+
+The attacker's log (`attacks.log`, 2 KB of the AIT archive) gives the step of each flow, and the step gives the phase:
+the leak is phase 1, from `vpn_connect` on phase 2, from `upload_rce_shell` phase 3, from `decide_crack_method`
+phase 4. Phase 4 is thus the cracking of the password and its use (the reverse shell), so wheeler,
+which has no cracking, also has the four phases.
+
+| Flows per phase (0 / 1 / 2 / 3 / 4) | Original | Corrected |
+|---|---|---|
+| santos | 333,964 / 12,861 / 5,670 / 26 / 228 | 279,152 / 38,575 / 34,893 / 87 / 42 |
+| fox | 400,024 / 14,678 / 56,443 / 28 / 61 | 283,036 / 44,027 / 144,085 / 42 / 44 |
+| russellmitchell | 465,069 / 15,779 / 155,194 / 28 / 11 | 203,964 / 53,008 / 378,980 / 87 / 42 |
+| harrison | 476,306 / 23,458 / 76,126 / 12 / 740 | 324,057 / 70,773 / 181,737 / 33 / 42 |
+| shaw | 435,972 / 60,930 / 2,263 / 10 / 78 | 426,984 / 60,930 / 11,273 / 24 / 42 |
+| wardbeck | 409,307 / 15,082 / 4,349 / 38 / 675 | 373,444 / 45,252 / 10,623 / 90 / 42 |
+| wheeler | 458,688 / 19,182 / 93,379 / 16 / 0 | 420,216 / 57,552 / 93,455 / 24 / 18 |
+| wilson | 672,479 / 21,228 / 39,584 / 18 / 741 | 586,942 / 63,687 / 83,364 / 15 / 42 |
+
+**Check.** The authors also label the log of the internal web server, line by line, and the correction does not use
+those labels. In all 8 scenarios, every request that they call an attack falls in a flow whose corrected
+label is attack, and every other request from the VPN in a benign one, except one per scenario: the
+request that opens the reverse shell, which they missed.
+
+**Limits.** Phases 3 and 4 are small (15 to 90 and 18 to 44 flows): each command is one flow at each of three
+sensors. The original phase 4 has more, but most are the employees'.
 
 ## Zeek version
 

@@ -25,6 +25,9 @@ def get_arguments(argv=None):
     parser.add_argument("--feature_group", type=str, default="base", choices=["flowonly", "base", "portaware"])
     parser.add_argument("--split_ratio", type=float, default=0.7)
     parser.add_argument("--split_seed", type=int, default=123, help="seed of the train/test split")
+    parser.add_argument("--label_set", type=str, default="original", choices=["original", "corrected"],
+                        help="labels to train and test on: those of the paper (default) or, for ait, the corrected "
+                             "ones (src/datasets/preprocess/corrected_labels.py)")
     # Model and training
     parser.add_argument("--model", type=str, default="lstm_multiclass", choices=list(ALLOWED_MODELS))
     parser.add_argument("--pretrained_net", type=Path, default=None,
@@ -48,6 +51,8 @@ def get_arguments(argv=None):
     parser.add_argument("--overwrite", action="store_true", help="discard a checkpoint of this run and train from scratch")
     args = parser.parse_args(argv)
 
+    if args.label_set == "corrected" and args.dataset != "ait":
+        parser.error(f"--label_set corrected is only for ait, not {args.dataset}")
     args.scenario = args.scenario or DEFAULT_SCENARIO[args.dataset]
     args.window_size = args.window_size or DEFAULT_WINDOW[args.dataset]
     if args.model.startswith("deepchronos_"):

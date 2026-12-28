@@ -48,9 +48,13 @@ logger = logging.getLogger("train_and_test")
 logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
 
 
-def run_name(args) -> str:
-    name = f"{args.model}_{args.feature_group}_w{args.window_size}_seed{args.seed}"
-    return f"{name}_pyrules" if args.rules == "python" else name
+def run_name(model: str, window_size: int, seed: int, feature_group: str = "base", rules: str = "pl",
+             label_set: str = "original") -> str:
+    """The name of the outputs of a run. What differs from the runs of the paper is at its end."""
+    name = f"{model}_{feature_group}_w{window_size}_seed{seed}"
+    if rules == "python":
+        name += "_pyrules"
+    return name if label_set == "original" else f"{name}_{label_set}"
 
 
 def checkpoint_dir(out_dir, name: str):
@@ -60,7 +64,7 @@ def checkpoint_dir(out_dir, name: str):
 # Arguments that define a run: a checkpoint saved with other values is not continued. The
 # number of epochs may grow (no schedule depends on it); device and threads may change.
 RUN_SETTINGS = ("dataset", "scenario", "window_size", "feature_group", "split_ratio", "split_seed",
-                "model", "pretrained_net", "rules", "batch_size", "learning_rate", "seed")
+                "label_set", "model", "pretrained_net", "rules", "batch_size", "learning_rate", "seed")
 
 
 def load_split(args, split: str):
@@ -74,6 +78,7 @@ def load_split(args, split: str):
         seed=args.split_seed,
         data_dir=args.data_dir,
         data_mode="deeplog" if args.model in DEEPCHRONOS_MODELS else "torch",
+        label_set=args.label_set,
     )
 
 
@@ -90,7 +95,7 @@ def main(argv=None):
     if args.num_threads:
         torch.set_num_threads(args.num_threads)
     device = get_device(args.device)
-    name = run_name(args)
+    name = run_name(args.model, args.window_size, args.seed, args.feature_group, args.rules, args.label_set)
     out_dir = args.experiment_dir / args.dataset / args.scenario / args.study / args.model
     logger.info(f"Run {name} on {device}, outputs in {out_dir}")
 
@@ -152,7 +157,7 @@ def train_and_test(args, device, name, out_dir, checkpoint):
         y_true,
         y_pred,
         times=times.iloc[test_set.flow_idx].reset_index(drop=True),
-        phase_starts=phase_start_times(meta["phase"].to_numpy(), times),
+        phase_starts=phase_start_times(test_set.flow_phases, times),
     )
     logger.info(
         f"{name}: macro F1 {metrics['macro_f1']:.4f}  FAR {metrics['false_alarm_rate']:.5f}  "

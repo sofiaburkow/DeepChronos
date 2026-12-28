@@ -15,6 +15,11 @@ Flows with equal start times are ordered as in the original data when a referenc
 for the scenario (santos and fox), on any machine; see preprocess/legacy_order.py.
 
 Download: https://zenodo.org/records/5789064 (pcaps) and https://zenodo.org/records/6610489 (netflows).
+
+Every flow has two labels: the original one (columns label, phase), of the published netflows and of
+the paper, and the corrected one (label_corrected, phase_corrected, with its label_evidence), from what
+the attacker did (see preprocess/corrected_labels.py). AITDataset(label_set="corrected") uses the second.
+
 The pcaps (7-27 GB per scenario) are not kept: the captures of one sensor host at a time are read
 from the archive on Zenodo, given to Zeek and deleted. What stays is the Zeek logs (about 100 MB).
 To use local copies instead, place (or symlink) any of these in <data_root>/ait/<scenario>/raw/;
@@ -33,13 +38,15 @@ import pandas as pd
 
 from src.datasets.base import AttackDataset, logger
 from src.datasets.preprocess.captures import CaptureArchive, capture_files_by_host
+from src.datasets.preprocess.corrected_labels import correct_labels, read_attack_steps, read_dns_queries
 from src.datasets.preprocess.label_flows import label_ait_flows
 from src.datasets.preprocess.pcap_to_zeek import run_zeek_on_recordings
 from src.datasets.preprocess.zeek_conn_to_csv import zeek_to_csv_ait
 from src.utils.locks import replace_atomically, write_text_atomically
 
 
-# Mapping of AIT netflow labels to the attack phases of the paper (from ait.ipynb).
+# Mapping of AIT netflow labels to the attack phases of the paper (from ait.ipynb): the original labels.
+# The corrected ones do not start from these labels, see preprocess/corrected_labels.py.
 EXFIL_LABELS = ["data exfiltration"]
 RECON_LABELS = ["dns_brute_force_start", "host_discover_local", "host_discover_dmz", "service_scan", "wpscan", "dirb_scan"]
 EXPLOIT_LABELS = [
@@ -87,11 +94,13 @@ class AITDataset(AttackDataset):
     dataset_name = "ait"
     data_folder = "ait"
     num_attack_phases = 4
+    LABEL_SETS = {"original": "phase", "corrected": "phase_corrected"}
     PORT_ATTRIBUTES = {"dns_port": (53, 53), "http_port": (80, 80), "https_port": (443, 443)}
 
     # 2: captures concatenated in first-packet order, stable sorts with the tie reference
     # 3: behavioral features computed in the original order of equal-time flows, Zeek with -D
-    PIPELINE_VERSION = 3
+    # 4: corrected labels next to the original ones
+    PIPELINE_VERSION = 4
 
     # Version of the Zeek logs. They need the captures again (hours of download), so a new
     # PIPELINE_VERSION keeps them; bump this one when the logs themselves must change.
@@ -204,6 +213,11 @@ class AITDataset(AttackDataset):
         return self.raw_path / "netflows"
 
     @property
+    def _attack_log(self) -> Path:
+        """The attacker's own log: when each step of the attack started."""
+        return self.raw_path / "attacks.log"
+
+    @property
     def _captures_record(self) -> Path:
         """The captures behind the Zeek logs, per sensor host in the order Zeek read them."""
         return self.zeek_dir / "captures.json"
@@ -230,6 +244,19 @@ class AITDataset(AttackDataset):
         if not archive.exists():
             _fetch(self.download_urls[self.scenario]["netflows"], archive)
         _unzip(archive, self.netflows_dir)
+
+    def _archive(self) -> CaptureArchive:
+        """The archive of the full dataset: the local copy, or the one on Zenodo."""
+        local = self.raw_path / f"{self.scenario}.zip"
+        return CaptureArchive(local if local.exists() else self.download_urls[self.scenario]["full_zip"])
+
+    def _obtain_attack_log(self):
+        """2 KB of the full dataset."""
+        if self._attack_log.exists():
+            return
+        name, root = "gather/attacker_0/logs/attacks.log", self._extracted_root()
+        content = (root / name).read_bytes() if root is not None else self._archive().read(name)
+        replace_atomically(self._attack_log, lambda tmp: tmp.write_bytes(content))
 
     def _extracted_root(self):
         """Directory of the extracted full dataset (the one containing gather/), if any."""
@@ -261,8 +288,7 @@ class AITDataset(AttackDataset):
         if root is not None:        # local captures, already extracted: read in place
             captures, temporary = capture_files_by_host(root), None
         else:
-            local = self.raw_path / f"{self.scenario}.zip"
-            archive = CaptureArchive(local if local.exists() else self.download_urls[self.scenario]["full_zip"])
+            archive = self._archive()
             root = temporary = self.interim_path / "captures"
         for host in hosts:
             logger.info(f"[ait/{self.scenario}] {host}: captures -> Zeek log")
@@ -313,7 +339,8 @@ class AITDataset(AttackDataset):
             sensor_hosts=self.sensor_hosts,
         )
 
-        # 4. Steps of notebooks/data_processing/ait.ipynb
+        # 4. Steps of notebooks/data_processing/ait.ipynb, and the corrected labels
+        self._obtain_attack_log()
         df_sim = self._trim_flows_to_simulation_time(labeled_dir / "all_flows_labeled_unprocessed.csv")
         sim_path = labeled_dir / "all_flows_labeled_sim.csv"
         self._remove_duplicates(df_sim).to_csv(sim_path, index=False)
@@ -342,17 +369,21 @@ class AITDataset(AttackDataset):
         # As in the notebook, the phases are added to the re-loaded CSV
         df = pd.read_csv(sim_path)
         df["phase"] = df["label"].apply(label_phase)
-        logger.info(f"[ait] Phase distribution: {df['phase'].value_counts().sort_index().to_dict()}")
+        queries = [read_dns_queries(self._zeek_log(host), self.zeek_dir / f"log_{host}_dns.log.gz").assign(sensor_host=host)
+                   for host in self.sensor_hosts]
+        df = df.join(correct_labels(df, read_attack_steps(self._attack_log), pd.concat(queries, ignore_index=True)))
+        for label_set, column in self.LABEL_SETS.items():
+            logger.info(f"[ait] Phases, {label_set} labels: {df[column].value_counts().sort_index().to_dict()}")
         replace_atomically(self.labeled_flows_path, lambda tmp: df.to_csv(tmp, index=False))
         return df
 
     def _clean_up_intermediate_files(self):
         """
-        Delete what can be made again in minutes from the files that stay: the Zeek logs and the
-        archive of the netflows (about 100 MB). Local copies of the captures are deleted too;
-        of symlinks, only the link.
+        Delete what can be made again in minutes from the files that stay: the Zeek logs, the
+        archive of the netflows and the attacker's log (about 100 MB). Local copies of the captures
+        are deleted too; of symlinks, only the link.
         """
-        keep = {self.zeek_dir, self.raw_path / f"{self.scenario}_netflows.zip"}
+        keep = {self.zeek_dir, self.raw_path / f"{self.scenario}_netflows.zip", self._attack_log}
         for folder in (self.raw_path, self.interim_path):
             for path in folder.iterdir() if folder.is_dir() else ():
                 if path in keep:

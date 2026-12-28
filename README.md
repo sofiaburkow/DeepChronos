@@ -77,6 +77,11 @@ uv run pytest              # tests; those on the paper's runs need the experimen
 `--models` and `--datasets` select a part of the table. `src.run.figures` draws the paper's
 confusion matrices and predictions over time, for one seed (`--seed`, default 123).
 
+The AIT flows have two label sets: the original labels, as in the paper (default), and corrected ones, since
+the original ones miss a part of the attack and call some employees attackers (`src/datasets/README.md`).
+`--label_set corrected` of `src.run.train_and_test`, `src.run.main_table` and `src.run.figures` uses the
+corrected ones. These runs have their own names (ending in `_corrected`), tables and figures.
+
 DeepChronos comes in four models, `deepchronos_<logic>_<training>`:
 
 - logic `temp` (T): the attack phase follows from the phases already seen for the source or the

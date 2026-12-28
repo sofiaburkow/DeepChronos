@@ -190,6 +190,13 @@ class CaptureArchive:
             if host is not None:
                 self.captures[host].append(entry)
 
+    def read(self, name: str) -> bytes:
+        """A small file of the archive, by the end of its path (zipfile checks the checksum)."""
+        found = [entry for entry in self.zip.infolist() if f"/{entry.filename}".endswith(f"/{name}")]
+        if len(found) != 1:
+            raise FileNotFoundError(f"{len(found)} files {name} in the archive")
+        return self.zip.read(found[0])
+
     def extract_captures(self, host: str, folder: Path) -> list[Path]:
         """
         Write the captures of a host under folder, each checked against the checksum in the archive,

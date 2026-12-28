@@ -26,7 +26,7 @@ Directory layout, per scenario:
         interim/zeek_logs/, interim/flows/     intermediate Zeek outputs
         all_flows_labeled.csv                  labeled flows
         all_flows_behavioral.csv               labeled flows + behavioral features
-        processed/flows_meta.pkl               per-flow label + logic features (sorted)
+        processed/flows_meta.pkl               per-flow labels + logic features (sorted)
         processed/<feature_group>/features.npy per-flow network input (float32)
         processed/<feature_group>/feature_names.json, transform.joblib
         processed/w<window>/split_r<ratio>_s<seed>.npz   window start indices per split
@@ -81,6 +81,8 @@ class AttackDataset(Dataset, ABC):
     dataset_name: str = None
     data_folder: str = None
     num_attack_phases: int = None
+    # The label sets of the dataset -> their column of phases. "original": the labels of the paper
+    LABEL_SETS = {"original": "phase"}
 
     DATA_ROOT = DEFAULT_DATASETS_FOLDER
     DATA_MODES = ("torch", "deeplog")
@@ -105,6 +107,7 @@ class AttackDataset(Dataset, ABC):
         transform_pipeline: Optional[Any] = None,
         data_mode: str = "torch",
         cleanup: bool = False,
+        label_set: str = "original",
     ):
         """
         Args:
@@ -120,6 +123,9 @@ class AttackDataset(Dataset, ABC):
             data_mode: "torch" (windows, labels) or "deeplog" (windows, attributes, labels).
             cleanup: delete raw/ and interim/ after processing (keeps the labeled flows; AIT also
                 keeps the Zeek logs and the archive of the netflows, to label the flows again).
+            label_set: one of LABEL_SETS, the labels that the windows take. The windows, their
+                features and the split are the same with every label set, so that models trained or
+                tested with different labels can be compared window by window.
         """
         if self.dataset_name is None:
             raise NotImplementedError("Subclass must set dataset_name")
@@ -127,6 +133,8 @@ class AttackDataset(Dataset, ABC):
             raise ValueError(f"split must be 'train' or 'test', got {split!r}")
         if data_mode not in self.DATA_MODES:
             raise ValueError(f"data_mode must be one of {self.DATA_MODES}, got {data_mode!r}")
+        if label_set not in self.LABEL_SETS:
+            raise ValueError(f"label_set of {self.dataset_name} must be one of {list(self.LABEL_SETS)}, got {label_set!r}")
 
         self.scenario = scenario
         self.split = split
@@ -135,6 +143,7 @@ class AttackDataset(Dataset, ABC):
         self.split_ratio = split_ratio
         self.seed = seed
         self.data_mode = data_mode
+        self.label_set = label_set
         self.cleanup = cleanup
         self._transform_pipeline = transform_pipeline
 
@@ -313,7 +322,8 @@ class AttackDataset(Dataset, ABC):
         """Per-flow label and logic features (the attributes used by the symbolic rules)."""
         self.processed_path.mkdir(parents=True, exist_ok=True)
         df = self.load_behavioral_features()
-        columns = ["phase"] + [c for c in LOGIC_FEATURES if c in df.columns and c != "phase"]
+        phases = list(self.LABEL_SETS.values())
+        columns = phases + [c for c in LOGIC_FEATURES if c in df.columns and c not in phases]
         for extra in ("end_time", "start_time_dt", "end_time_dt"):
             if extra in df.columns and extra not in columns:
                 columns.append(extra)
@@ -359,7 +369,10 @@ class AttackDataset(Dataset, ABC):
     # ------------------------------------------------------------------
 
     def _split_and_save_data(self):
-        """Stratified split of the window indices, as temporal_split_windows."""
+        """
+        Stratified split of the window indices, as temporal_split_windows. Stratified by the original
+        labels for every label set (see __init__).
+        """
         phases = pd.read_pickle(self.meta_path)["phase"].to_numpy()
         n_windows = len(phases) - self.window_size + 1
         if n_windows <= 0:
@@ -396,12 +409,14 @@ class AttackDataset(Dataset, ABC):
         self.flow_features = features                      # [n_flows, F] float32
         self.t = t                                         # window start indices
         self.flow_idx = t + self.window_size - 1           # index of the last flow of each window
-        self.labels = meta["phase"].to_numpy()[self.flow_idx]
+        self.flow_phases = meta[self.LABEL_SETS[self.label_set]].to_numpy()      # of every flow, not only of the split
+        self.labels = self.flow_phases[self.flow_idx]
         self.logic_features = {c: meta[c].to_numpy()[self.flow_idx] for c in meta.columns}
 
         logger.info(
             f"[{self.dataset_name}/{self.scenario}] {self.split}: {len(self)} windows of "
-            f"{self.window_size} x {self.num_features} features, classes {sorted(set(self.labels.tolist()))}"
+            f"{self.window_size} x {self.num_features} features, {self.label_set} labels, "
+            f"classes {sorted(set(self.labels.tolist()))}"
         )
 
     @property

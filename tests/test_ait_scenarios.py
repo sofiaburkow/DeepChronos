@@ -119,3 +119,47 @@ def test_windows_and_features(splits, flows):
     behavioral = pd.read_csv(train.behavioral_path, usecols=numeric)
     assert behavioral.notna().all().all() and (behavioral["connections_per_src_60s"] >= 1).all()
 
+
+
+# ----------------------------------------------------------------------
+# Corrected labels (rules and small cases: tests/test_corrected_labels.py)
+# ----------------------------------------------------------------------
+
+def test_corrected_labels_follow_the_attack(flows, scenario):
+    attack = flows[flows["phase_corrected"] > 0]
+    assert set(flows["phase_corrected"]) == {0, 1, 2, 3, 4}     # in every scenario, also without cracking
+    assert ((flows["label_evidence"] == "-") == (flows["phase_corrected"] == 0)).all()
+    assert attack.groupby("phase_corrected")["start_time"].min().is_monotonic_increasing
+    period, started = AITDataset.times[scenario], pd.to_datetime(attack["start_time"], unit="s")
+    after_leak = started[attack["phase_corrected"] > 1]
+    minute = pd.Timedelta(minutes=1)
+    assert after_leak.between(period["attack_start"] - minute, period["attack_end"] + minute).all()
+
+
+def test_corrected_leak_at_every_sensor_that_it_crosses(flows):
+    leak = flows[flows["phase_corrected"] == 1]
+    assert flows.loc[flows["phase"] == 1, "phase_corrected"].eq(1).all()        # nothing of the original is lost
+    counts = leak["sensor_host"].value_counts()
+    assert set(counts.index) == {"internal_share", "inet-firewall", "attacker_0"}
+    assert counts.max() / counts.min() < 1.01
+
+
+def test_corrected_commands_are_seen_three_times(flows):
+    """Each command to the hacked server: on the attacker's machine, at the VPN server and at the server."""
+    commands = flows[flows["phase_corrected"] == 3].groupby("label_corrected")["sensor_host"].agg(sorted)
+    assert len(commands) >= 5
+    assert commands.map(lambda sensors: sensors == ["attacker_0", "intranet_server", "vpn"]).all(), commands.to_dict()
+
+
+def test_label_sets_share_windows_and_split(splits, scenario):
+    for window in (100, 10):
+        for split in ("train", "test"):
+            original = splits[split] if window == 100 else AITDataset(scenario=scenario, split=split, window_size=window)
+            corrected = AITDataset(scenario=scenario, split=split, window_size=window, data_mode="deeplog",
+                                   label_set="corrected")
+            assert np.array_equal(original.t, corrected.t)
+            assert np.array_equal(original.flow_features, corrected.flow_features)
+            assert set(corrected.labels.tolist()) == {0, 1, 2, 3, 4}
+            # The split is drawn on the original labels, and still gives every corrected class about its share
+            of_split = np.bincount(corrected.labels, minlength=5) / np.bincount(corrected.flow_phases[window - 1:], minlength=5)
+            assert of_split == pytest.approx(0.7 if split == "train" else 0.3, abs=0.2)

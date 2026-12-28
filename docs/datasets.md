@@ -75,6 +75,10 @@ Additionally, the original dataset starts the **Data Exfiltration** activity bef
 
 This ordering is used throughout all AIT-LDS V2 experiments.
 
+The flows have two label sets, the original labels and corrected ones. With the corrected labels, phase 4 also
+includes the reverse shell with which the attacker uses the cracked password, the only part of the privilege
+escalation that is visible in the network traffic. See `src/datasets/README.md`.
+
 ---
 
 ## Dataset Preparation

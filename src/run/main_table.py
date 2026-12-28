@@ -10,6 +10,9 @@ Runs of the paper's main table (LSTM baselines and DeepChronos) and their summar
     # summarise: mean/std over seeds, next to the paper's numbers
     uv run python -m src.run.main_table summarize
 
+    # the same three commands with the corrected labels (AIT): other runs, next to the original ones
+    uv run python -m src.run.main_table run --label_set corrected --jobs 4 --device mps
+
 Stopping and continuing, as in MIA_Bench: every run saves a checkpoint after each epoch
 (src.utils.checkpoints). Stop the runner with Ctrl-C, `kill <pid>` (the pid is in `status`), or
 by shutting down: it kills its runs, each losing at most its current epoch. `run` with the same
@@ -27,6 +30,7 @@ On a CPU-only machine use several runs with 2 threads each; on a CUDA machine --
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -40,9 +44,10 @@ from typing import Optional
 
 import pandas as pd
 
+from src.datasets import get_dataset_class
 from src.evaluation.report import aggregate_runs
 from src.models import DEEPCHRONOS_MODELS, NEURAL_MODELS
-from src.run.train_and_test import checkpoint_dir
+from src.run.train_and_test import checkpoint_dir, run_name
 from src.utils.checkpoints import load_checkpoint
 from src.utils.locks import FileLock
 from src.utils.settings import DEFAULT_SCENARIO, DEFAULT_WINDOW
@@ -80,7 +85,7 @@ def table_runs(args):
     models of a seed come first, so that the partial results of a stopped table compare them.
     """
     for dataset, seed, model in product(args.datasets, args.seeds, args.models):
-        name = f"{model}_base_w{DEFAULT_WINDOW[dataset]}_seed{seed}"
+        name = run_name(model, DEFAULT_WINDOW[dataset], seed, label_set=args.label_set)
         yield f"{dataset}/{name}", name, run_dir(args.experiment_dir, dataset, model), dataset, model, seed
 
 
@@ -116,6 +121,7 @@ def run_all(args):
             continue
         cmd = [sys.executable, "-m", "src.run.train_and_test", "--dataset", dataset, "--model", model,
                "--seed", str(seed), "--device", args.device, "--epochs", str(args.epochs),
+               "--label_set", args.label_set,
                "--experiment_dir", str(args.experiment_dir)]
         if args.threads:
             cmd += ["--num_threads", str(args.threads)]
@@ -220,13 +226,20 @@ def summarize(args):
 
 
 def summarize_table(args, name: str, models: list[str]):
-    """Mean and standard deviation over the finished seeds, next to the paper's, in reports/main_table/<name>.csv."""
+    """
+    Mean and standard deviation over the finished seeds, in reports/main_table/<name>.csv, next to the
+    paper's. With the corrected labels, in <name>_corrected.csv, without the paper's: it has no such runs.
+    """
+    if args.label_set != "original":
+        name += f"_{args.label_set}"
     tables = []
     for dataset in args.datasets:
         runs = {}
         for model in models:
-            files = sorted(f for f in (run_dir(args.experiment_dir, dataset, model) / "metrics").glob("*.json")
-                           if not f.name.startswith("."))  # not the temporary file of an interrupted write
+            # Only the runs of the table: the folder also has those with other rules or labels
+            pattern = re.compile(run_name(model, DEFAULT_WINDOW[dataset], r"\d+", label_set=args.label_set) + r"\.json")
+            folder = run_dir(args.experiment_dir, dataset, model) / "metrics"
+            files = sorted(f for f in folder.glob("*.json") if pattern.fullmatch(f.name))
             if files:
                 runs[model] = [json.loads(f.read_text()) for f in files]
         if not runs:
@@ -234,6 +247,9 @@ def summarize_table(args, name: str, models: list[str]):
         ours = aggregate_runs(runs)
         ours.insert(0, "Dataset", dataset)
         ours.insert(2, "Source", "this code")
+        tables.append(ours)
+        if args.label_set != "original":
+            continue
 
         original, scenario = PAPER_REPORTS[dataset]
         paper = pd.read_csv(PATH_REPO / "reports" / original / scenario / "logic_study" / "avg_metrics.csv")
@@ -241,7 +257,7 @@ def summarize_table(args, name: str, models: list[str]):
         paper = paper[paper["Model"].isin(rename)].assign(Model=lambda d: d["Model"].map(rename))
         paper.insert(0, "Dataset", dataset)
         paper.insert(2, "Source", "paper")
-        tables += [ours, paper]
+        tables.append(paper)
 
     if not tables:
         print(f"{name}: no finished run")
@@ -264,6 +280,8 @@ def main():
     parser.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=DATASETS)
     parser.add_argument("--models", nargs="+", default=list(MODELS), choices=MODELS)
     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
+    parser.add_argument("--label_set", default="original", choices=["original", "corrected"],
+                        help="the labels of the paper (default) or the corrected ones, which only AIT has")
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--jobs", type=int, default=1, help="runs in parallel")
@@ -271,6 +289,7 @@ def main():
     parser.add_argument("--experiment_dir", type=Path, default=DEFAULT_EXPERIMENTS_FOLDER)
     parser.add_argument("--overwrite", action="store_true", help="run: train every selected run again, from scratch")
     args = parser.parse_args()
+    args.datasets = [d for d in args.datasets if args.label_set in get_dataset_class(d).LABEL_SETS]
     {"run": run_all, "status": status, "summarize": summarize}[args.command](args)
 
 
