@@ -99,7 +99,7 @@ def table_runs(args):
     of a stopped table compare them.
     """
     for dataset, seed, model in product(args.datasets, args.seeds, args.models):
-        name = run_name(model, DEFAULT_WINDOW[dataset], seed, label_set=args.label_set)
+        name = run_name(model, DEFAULT_WINDOW[dataset], seed, label_set=args.label_set, epochs=args.epochs)
         yield Run(f"{dataset}/{name}", name, run_dir(args.experiment_dir, dataset, model),
                   [FLAGS["dataset"], dataset, FLAGS["model"], model, FLAGS["seed"], str(seed),
                    FLAGS["label_set"], args.label_set])
@@ -255,7 +255,8 @@ def summarize_table(args, name: str, models: list[str]):
         runs = {}
         for model in models:
             # Only the runs of the table: the folder also has those with other rules or labels
-            pattern = re.compile(run_name(model, DEFAULT_WINDOW[dataset], r"\d+", label_set=args.label_set) + r"\.json")
+            pattern = re.compile(run_name(model, DEFAULT_WINDOW[dataset], r"\d+", label_set=args.label_set,
+                                          epochs=args.epochs) + r"\.json")
             folder = run_dir(args.experiment_dir, dataset, model) / "metrics"
             files = sorted(f for f in folder.glob("*.json") if pattern.fullmatch(f.name))
             if files:

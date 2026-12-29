@@ -7,6 +7,9 @@ import torch.nn as nn
 
 
 NEURAL_MODELS = ("lstm_multiclass", "lstm_ensemble")
+# The LSTM of DeepChronos trained alone, to tell malicious windows from benign ones: the pretrained models start
+# from it. It gives no phases, so it is not in the main table
+DETECTOR = "lstm_detector"
 # deepchronos_<logic>_<training>: logic T (temp) or T+R (temp_context); LSTM trained with the logic
 # from random weights (endtoend) or from a detector of malicious windows (pretrained)
 DEEPCHRONOS_MODELS = (
@@ -15,7 +18,7 @@ DEEPCHRONOS_MODELS = (
     "deepchronos_temp_context_endtoend",
     "deepchronos_temp_context_pretrained",
 )
-ALLOWED_MODELS = NEURAL_MODELS + DEEPCHRONOS_MODELS
+ALLOWED_MODELS = NEURAL_MODELS + (DETECTOR,) + DEEPCHRONOS_MODELS
 
 
 def import_model(model: str, input_dim: int, num_classes: int, dataset: str = None,
@@ -27,7 +30,7 @@ def import_model(model: str, input_dim: int, num_classes: int, dataset: str = No
     """
     if model not in ALLOWED_MODELS:
         raise ValueError(f"Model {model!r} not recognized, expected one of {ALLOWED_MODELS}")
-    if model in NEURAL_MODELS:
+    if model in (*NEURAL_MODELS, DETECTOR):
         from .neural import build_lstm
 
         return build_lstm(mode=model.split("_", 1)[1], input_dim=input_dim, num_classes=num_classes)

@@ -106,6 +106,15 @@ class AITDataset(AttackDataset):
     LARGE_UPLOAD = 100_000
     LONG_QUERY = 200
 
+    # The signs v2 add these. In harrison the queries of the leak are shorter, 151 to 200 bytes, so its leak query
+    # starts at 150: this one was not chosen on santos only. The answers to the attacker's commands on the hacked
+    # server have about 507,000 bytes. A scan opens many connections, or reaches many machines, in a minute
+    LEAK_QUERY = 150
+    BIG_ANSWER = 400_000
+    SCAN_CONNECTIONS = 100
+    SCAN_TARGETS = 20
+    VPN_PORT = 1194
+
     # 2: captures concatenated in first-packet order, stable sorts with the tie reference
     # 3: behavioral features computed in the original order of equal-time flows, Zeek with -D
     # 4: corrected labels next to the original ones
@@ -419,19 +428,45 @@ class AITDataset(AttackDataset):
 
     def _sign_attributes(self) -> dict[str, np.ndarray]:
         """
-        large_upload: the source sent more than LARGE_UPLOAD bytes; long_query: more than LONG_QUERY (for DNS);
-        leak_pair: a leak flow between the same two addresses is in the history;
-        from_victim: the source received an exploit that is in the history.
+        Of the flow itself:
+            large_upload    the source sent more than LARGE_UPLOAD bytes
+            long_query      ... more than LONG_QUERY, for DNS (signs v1)
+            leak_query      ... more than LEAK_QUERY, for DNS (signs v2)
+            no_size         Zeek has no count of the bytes that the source sent
+            big_answer      the destination sent more than BIG_ANSWER bytes
+            vpn_port        the flow goes to the port of the VPN
+            scan            in the last 60 s the source opened more than SCAN_CONNECTIONS connections, or reached
+                            more than SCAN_TARGETS machines
+
+        From the attack flows in the history. The victim is the machine that received an exploit, the attacker
+        the machine that opened a VPN connection of the recon:
+            leak_pair       there was a leak between the same two addresses
+            exploit_pair    there was an exploit between the same two addresses
+            from_victim     the source is the victim
+            to_victim       the destination is the victim
+            to_attacker     the destination is the attacker
         """
-        meta, sent, known = self.flow_meta, self._orig_bytes(), self._known_at()
+        meta, known = self.flow_meta, self._known_at()
+        sent, answered = self._flow_bytes("orig_bytes"), self._flow_bytes("resp_bytes")
         start, source, target = meta["start_time"].to_numpy(float), meta["src_ip"].to_numpy(), meta["dst_ip"].to_numpy()
         pairs = (meta["src_ip"] + ">" + meta["dst_ip"]).to_numpy()
+        vpn_port = meta["dport"].to_numpy() == self.VPN_PORT
         leaks, exploits = self.flow_phases == 1, self.flow_phases == 3
+        connects = (self.flow_phases == 2) & vpn_port & (meta["proto"].astype(str) == "udp").to_numpy()
         return {
             "large_upload": sent > self.LARGE_UPLOAD,
             "long_query": sent > self.LONG_QUERY,
+            "leak_query": sent > self.LEAK_QUERY,
+            "no_size": sent == 0,
+            "big_answer": answered > self.BIG_ANSWER,
+            "vpn_port": vpn_port,
+            "scan": ((meta["connections_per_src_60s"] > self.SCAN_CONNECTIONS)
+                     | (meta["unique_targets_60s"] > self.SCAN_TARGETS)).to_numpy(),
             "leak_pair": appeared_before(pairs, start, pairs[leaks], known[leaks]),
+            "exploit_pair": appeared_before(pairs, start, pairs[exploits], known[exploits]),
             "from_victim": appeared_before(source, start, target[exploits], known[exploits]),
+            "to_victim": appeared_before(target, start, target[exploits], known[exploits]),
+            "to_attacker": appeared_before(target, start, source[connects], known[connects]),
         }
 
     def _phase_flags(self) -> np.ndarray:

@@ -32,8 +32,7 @@ import pandas as pd
 from src.datasets import get_dataset_class
 from src.evaluation.plots import plot_confusion_matrix
 from src.evaluation.temporal import flow_start_times, phase_start_times, temporal_consistency
-from src.models import ALLOWED_MODELS
-from src.run.main_table import DATASETS, STUDY, run_dir
+from src.run.main_table import DATASETS, MODELS, STUDY, run_dir
 from src.run.train_and_test import run_name
 from src.utils.settings import DEFAULT_SCENARIO, DEFAULT_WINDOW, add_option
 from src.utils.variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER, PATH_REPO
@@ -138,7 +137,7 @@ def main():
     """Draw the figures of the selected datasets and models (command line)."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=DATASETS, help="default: all")
-    parser.add_argument("--models", nargs="+", default=list(ALLOWED_MODELS), choices=ALLOWED_MODELS,
+    parser.add_argument("--models", nargs="+", default=list(MODELS), choices=MODELS,
                         help="default: all")
     add_option(parser, "seed", type=int, default=123, help="the runs with this seed are drawn")
     add_option(parser, "label_set", default="original", choices=["original", "corrected"], help="labels of the runs")

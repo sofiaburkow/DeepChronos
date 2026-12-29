@@ -7,11 +7,12 @@ To change or add rules, edit the list of the dataset below: one rule per attack 
 (formulas.py). A new attribute is first added to the dataset (PORT_ATTRIBUTES, PROTOCOL_ATTRIBUTES
 and _sign_attributes in src/datasets).
 
-Two groups of functions (docs/history_settings.md explains the settings with examples):
+Three groups of functions (docs/history_settings.md and docs/sharper_rules.md explain them with examples):
 
     paper_phases      the paper: the flags of a flow come from its own label, so exactly one phase is next
     history_phases    the flags come from the earlier flows. A flow can then belong to the current phase
                       again or start the next one, and `phase_by` says how to choose
+    sign_phases       as history_phases, with signs for every flow of a phase: a flow without any is refused
 """
 
 from src.models.deepchronos.formulas import Flow, Formula, all_of, any_of
@@ -50,7 +51,12 @@ PHASE_RULES = {"ait": ait, "darpa": darpa}
 
 
 # ----------------------------------------------------------------------
-# Signs that the attack moves on to a phase. To try others: write a function like ait_v1, add its name to SIGNS.
+# Signs of the phases, of two kinds. To try others: write a function like ait_v1 or ait_v2, add its name to
+# FIRST_FLOW or EVERY_FLOW.
+#
+#     FIRST_FLOW    what the first flow of a phase looks like: the attack moves on. The other malicious flows
+#                   are of the current phase, whatever they look like
+#     EVERY_FLOW    what every flow of a phase looks like. A malicious flow without any sign is benign
 # ----------------------------------------------------------------------
 
 def ait_v1(flow: Flow) -> dict[int, Formula]:
@@ -62,7 +68,68 @@ def ait_v1(flow: Flow) -> dict[int, Formula]:
     }
 
 
-SIGNS = {"ait": {"v1": ait_v1}, "darpa": {}}
+def ait_v2(flow: Flow, phase_by: str = "signs") -> dict[int, Formula]:
+    """
+    Phase -> what every malicious flow of it looks like. The victim is the machine that received an exploit, the
+    attacker the machine that opened the VPN connection of the recon (AITDataset._sign_attributes).
+    """
+    internal = flow.home_orig & flow.home_resp
+    # A request to the victim can be of the exploit or of the cracking. The LSTM says which, or without it:
+    # the cracking, once there was one
+    more_cracking = flow.to_victim if phase_by == "lstm" else flow.to_victim & flow.seen(4)
+    return {
+        # leak: a long DNS query, or a copy without a size between two machines that had a leak
+        1: flow.udp & flow.dns_port & (flow.leak_query | (flow.leak_pair & flow.no_size)),
+        # recon: the attacker enters the VPN, or a machine scans the network
+        2: internal & ((flow.udp & flow.vpn_port) | flow.scan),
+        # exploit: after the recon a large upload to a web server, and then every request to that server
+        3: (flow.seen(2) & internal & flow.tcp & flow.https_port & flow.large_upload) | flow.to_victim,
+        # cracking: the victim opens a connection, or after the exploit someone connects to the attacker
+        4: flow.from_victim | (flow.seen(3) & flow.tcp & flow.to_attacker) | more_cracking,
+    }
+
+
+def ait_certain(flow: Flow) -> Formula:
+    """A flow so typical of the attack that it is one even if the LSTM says benign (signs v2-adds)."""
+    long_query_again = flow.udp & flow.dns_port & flow.leak_query & flow.leak_pair
+    connects_back = flow.seen(3) & flow.tcp & flow.to_attacker
+    command_on_victim = flow.exploit_pair & flow.big_answer
+    return long_query_again | connects_back | command_on_victim
+
+
+def darpa_v2(flow: Flow, phase_by: str = "signs") -> dict[int, Formula]:
+    """
+    Phase -> what every malicious flow of it looks like. The attacker is the outside machine that swept, probed or
+    attacked the network, the victim a machine that it attacked (DARPADataset._sign_attributes).
+    """
+    inbound, outbound = ~flow.home_orig & flow.home_resp, flow.home_orig & ~flow.home_resp
+    sadmind = inbound & flow.udp & (flow.sadmind_port | flow.non_privileged_port)
+    telnet = inbound & flow.tcp & flow.telnet_port
+    return {
+        # sweep: ICMP across the border
+        1: flow.icmp & (inbound | outbound),
+        # probe: a request to sadmind, or the ICMP errors that come back
+        2: sadmind | (flow.seen(2) & outbound & flow.icmp),
+        # break-in: sadmind does not answer (it was hacked), any later request to it, or telnet to see if it worked
+        3: (sadmind & ((flow.non_privileged_port & flow.no_answer) | flow.seen(3))) | (flow.seen(2) & telnet),
+        # install: remote shells between the attacker and a victim, or a telnet session with some work in it
+        4: flow.tcp & ((flow.from_victim & flow.to_attacker) | (outbound & flow.rsh_port)
+                       | (inbound & flow.to_victim & (~flow.telnet_port | flow.long_session))),
+        # DDoS: after the install, a flood of connections to or from an outside machine
+        5: flow.seen(4) & flow.tcp & ~(flow.home_orig & flow.home_resp) & flow.flood,
+    }
+
+
+def darpa_certain(flow: Flow) -> Formula:
+    """Every flow from or to the attacker is part of the attack, even if the LSTM says benign (signs v2-adds)."""
+    return flow.from_attacker | flow.to_attacker
+
+
+FIRST_FLOW = {"ait": {"v1": ait_v1}, "darpa": {}}
+EVERY_FLOW = {"ait": {"v2": ait_v2, "v2-adds": ait_v2},
+              "darpa": {"v2": darpa_v2, "v2-adds": darpa_v2}}
+CERTAIN = {"ait": {"v2-adds": ait_certain}, "darpa": {"v2-adds": darpa_certain}}     # the signs that also find attacks without the LSTM
+SIGNS = {dataset: [*FIRST_FLOW[dataset], *EVERY_FLOW[dataset]] for dataset in PHASE_RULES}
 
 
 def ait_leak(flow: Flow) -> Formula:
@@ -132,7 +199,7 @@ def history_phases(dataset: str, logic: str, leak: str, phase_by: str, signs: st
     moves_on = {}       # phase p -> when a malicious flow at phase p already starts the next one
     for p, following in zip(sequence, sequence[1:]):
         if phase_by == "signs":
-            moves_on[p] = SIGNS[dataset][signs](flow)[following]
+            moves_on[p] = FIRST_FLOW[dataset][signs](flow)[following]
         elif phase_by == "rules" and logic == "temp_context":
             moves_on[p] = ~rules[p] & rules[following]
 
@@ -161,8 +228,33 @@ def history_phases(dataset: str, logic: str, leak: str, phase_by: str, signs: st
     return [phases[p] for p in sorted(phases)]
 
 
+def sign_phases(dataset: str, phase_by: str, signs: str) -> list[Formula]:
+    """
+    The logic of the signs that describe every flow of a phase (EVERY_FLOW), with the leak at any time:
+
+        signs    a malicious flow is of the phase whose sign it has. If it has several, it is a leak, else of the
+                 latest phase
+        lstm     the LSTM gives the phase, and the logic refuses it if the flow does not have its sign. A flow
+                 with the sign of the leak can only be a leak
+
+    With the signs in CERTAIN, some flows count as malicious whatever the LSTM says.
+    """
+    flow = Flow()
+    has_sign = EVERY_FLOW[dataset][signs](flow, phase_by)
+    malicious = flow.malicious
+    if signs in CERTAIN[dataset]:
+        malicious = malicious | CERTAIN[dataset][signs](flow)
+    leak = [1] if dataset in LEAK else []
+    order = leak + [p for p in sorted(has_sign, reverse=True) if p not in leak]      # from the strongest sign
+    phases = {}
+    for k, p in enumerate(order):
+        stronger = [q for q in order[:k] if q in leak or phase_by != "lstm"]
+        phases[p] = all_of([has_sign[p], *(~has_sign[q] for q in stronger)]) & malicious
+    return [phases[p] for p in sorted(phases)]
+
+
 def check_settings(dataset: str, history: str = "label", leak: str = "first", phase_by: str = "rules",
-                   signs: str = None):
+                   signs: str = None, logic: str = "temp"):
     """Raise ValueError for settings that do not go together, or that the dataset does not have."""
     if leak not in LEAKS:
         raise ValueError(f"leak must be one of {LEAKS}, got {leak!r}")
@@ -173,11 +265,20 @@ def check_settings(dataset: str, history: str = "label", leak: str = "first", ph
                          "history='address', 'linked' or 'network'")
     if leak == "anytime" and dataset not in LEAK:
         raise ValueError(f"{dataset} has no leak that could come at any time")
-    if phase_by == "signs" and signs not in SIGNS[dataset]:
-        raise ValueError(f"{dataset} has no signs {signs!r}, only {list(SIGNS[dataset])}" if SIGNS[dataset] else
+    if (phase_by == "signs" or signs is not None) and signs not in SIGNS[dataset]:
+        raise ValueError(f"{dataset} has no signs {signs!r}, only {SIGNS[dataset]}" if SIGNS[dataset] else
                          f"{dataset} has no signs yet (SIGNS in src/models/deepchronos/rules.py)")
-    if phase_by != "signs" and signs is not None:
-        raise ValueError("signs is only for phase_by='signs'")
+    if signs is None:
+        return
+    every_flow = signs in EVERY_FLOW[dataset]
+    if phase_by == "rules" or (phase_by == "lstm" and (not every_flow or signs in CERTAIN[dataset])):
+        raise ValueError(f"signs {signs!r} is only for phase_by='signs'"
+                         + (" or 'lstm'" if every_flow and signs not in CERTAIN[dataset] else ""))
+    if every_flow and dataset in LEAK and leak != "anytime":
+        raise ValueError(f"the signs {signs!r} recognise the leak at any time: they need leak='anytime'")
+    if every_flow and logic != "temp":
+        raise ValueError(f"the signs {signs!r} already say what a flow of each phase looks like, instead of the rules "
+                         "of the paper: they need the model without them (deepchronos_temp_endtoend)")
 
 
 def class_formulas(dataset: str, logic: str, history: str = "label", leak: str = "first", phase_by: str = "rules",
@@ -187,9 +288,11 @@ def class_formulas(dataset: str, logic: str, history: str = "label", leak: str =
     a flow, otherwise the probabilities of the classes add up to more than 1. The exception is
     phase_by="lstm", where they are the phases that the logic accepts (see DeepChronos.classify).
     """
-    check_settings(dataset, history, leak, phase_by, signs)
+    check_settings(dataset, history, leak, phase_by, signs, logic)
     if history == "label":
         phases = paper_phases(dataset, logic)
+    elif signs in EVERY_FLOW[dataset]:
+        phases = sign_phases(dataset, phase_by, signs)
     else:
         phases = history_phases(dataset, logic, leak, phase_by, signs)
     return [~any_of(phases), *phases]

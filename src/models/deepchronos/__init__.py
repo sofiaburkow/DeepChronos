@@ -53,6 +53,7 @@ def program_file(dataset: str, logic: str, history: str = "label", leak: str = "
 
         ait, temp                                           ait/all_scenarios/temp/paper.pl
         ait, temp, network, leak anytime, signs v1          ait/all_scenarios/temp/history_leak-anytime_by-signs-v1.pl
+        ... lstm with signs v2                              ait/all_scenarios/temp/history_leak-anytime_by-lstm-v2.pl
 
     The histories address, linked and network give other flags, not another logic: they share the program.
     A scenario with a program of its own, in programs/<dataset>/<scenario>/, uses that one instead of all_scenarios/.
@@ -153,6 +154,25 @@ def query_loss(probabilities: torch.Tensor, labels: torch.Tensor) -> torch.Tenso
     return -torch.log(probabilities.gather(1, labels[:, None]) + 1e-12).mean()
 
 
+def joint_loss(lstm_weight: float):
+    """
+    The loss of the answer after the logic, plus lstm_weight x the loss of the LSTM's own answer.
+
+    A flow that the logic settles by itself, for example a refused one, gives the LSTM no correction through
+    the logic: the LSTM may call it malicious and the answer is still right. The second part corrects it on
+    every flow (docs/sharper_rules.md).
+
+    Returns loss(model, windows, attributes, labels), for the batch_loss of the Trainer.
+    """
+    def loss(model: DeepChronos, windows: torch.Tensor, attributes: torch.Tensor, labels: torch.Tensor):
+        """The loss of a batch, as described above."""
+        event = model.network(windows)
+        own = labels if model.scores_phases else (labels > 0).long()
+        return query_loss(model.classify(event, attributes), labels) + lstm_weight * query_loss(event, own)
+
+    return loss
+
+
 def build_deepchronos(dataset: str, logic: str, input_dim: int, num_classes: int,
                       attribute_names: list[str], rules: str = "pl", history: str = "label",
                       leak: str = "first", phase_by: str = "rules", signs: str = None,
@@ -176,7 +196,7 @@ def build_deepchronos(dataset: str, logic: str, input_dim: int, num_classes: int
     """
     if logic not in LOGICS:
         raise ValueError(f"Unknown logic {logic!r}, expected one of {LOGICS}")
-    check_settings(dataset, history, leak, phase_by, signs)
+    check_settings(dataset, history, leak, phase_by, signs, logic)
     if rules == "pl":
         program = program_file(dataset, logic, history, leak, phase_by, signs, scenario)
         if not program.exists():
@@ -194,5 +214,5 @@ def build_deepchronos(dataset: str, logic: str, input_dim: int, num_classes: int
                        num_phases=num_classes - 1 if phase_by == "lstm" else None)
 
 
-__all__ = ["DeepChronos", "LOGICS", "PROGRAMS", "RULES", "build_deepchronos", "compile_program", "program_file",
-           "query_loss"]
+__all__ = ["DeepChronos", "LOGICS", "PROGRAMS", "RULES", "build_deepchronos", "compile_program", "joint_loss",
+           "program_file", "query_loss"]

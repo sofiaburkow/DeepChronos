@@ -75,23 +75,29 @@ stay the same. [history_settings.md](history_settings.md) explains them on a rea
 |---|---|---|
 | `--model` | **`lstm_multiclass`** | one LSTM that gives the phase, without logic |
 | | `lstm_ensemble` | one LSTM per phase, joined at the end, without logic |
+| | `lstm_detector` | the LSTM of DeepChronos trained alone: it only says benign or malicious, so its macro F1 is not comparable with the others |
 | | `deepchronos_temp_endtoend` | an LSTM that says benign or malicious, and a logic on the **order** of the phases (T) |
 | | `deepchronos_temp_context_endtoend` | the same, and the flow must also fit the **rule** of its phase, such as port and protocol (T+R) |
 | | `deepchronos_temp_pretrained`, `deepchronos_temp_context_pretrained` | T and T+R, whose LSTM starts from a trained detector of malicious windows |
 | `--model_pretrained_net` | a file, **the paper's**, in `pretrained/` | that detector, for the two `pretrained` models |
+| | `trained` | the `lstm_detector` with the same data and seed. It is trained first, as in the paper, if it does not exist yet |
 
 ## Logic
 
 Only for DeepChronos. Changing `--logic_leak` or `--logic_phase_by` needs a `--data_history` other than `label`.
-[history_settings.md](history_settings.md) explains both on a real attack.
+[history_settings.md](history_settings.md) explains both on a real attack, and [sharper_rules.md](sharper_rules.md)
+the signs `v2`.
 
 | Option | Values | Meaning |
 |---|---|---|
 | `--logic_leak` | **`first`**, `anytime` | ait: the data leak is the first phase of the attack, or can come at any time |
 | `--logic_phase_by` | **`rules`** | the attack moves on to the next phase when a flow no longer fits the rule of the current one but fits the next. T has no rules: it moves on only once a flow of the next phase is in the past |
-| | `signs` | it moves on when a flow has the sign of the next phase, for example a large upload (ait) |
+| | `signs` | a set of signs says which phase a flow looks like, for example a large upload to a web server for the exploit |
 | | `lstm` | the LSTM gives a probability to every phase, and the logic refuses the impossible ones |
-| `--logic_signs` | **`v1`** | which set of signs, with `--logic_phase_by signs` |
+| `--logic_signs` | **`v1`** (ait) | signs of the **first** flow of a phase: the attack moves on. The logic refuses nothing |
+| | **`v2`** (darpa), also for ait | signs of **every** flow of a phase. An attack flow without a sign is refused: it becomes benign. Also with `--logic_phase_by lstm`: the LSTM names the phase, and the flow must have its sign |
+| | `v2-adds` | as `v2`, and the most typical flows are attacks even if the LSTM says benign |
+| `--logic_test_signs` | the same names, **none** | other signs for the test only: `--logic_signs v1 --logic_test_signs v2-adds` trains with `v1` and tests with `v2-adds`. The network is the one of the run without this option, so nothing is trained twice. Recommended with `v2` and `v2-adds` ([why](sharper_rules.md)) |
 | `--logic_rules` | **`pl`**, `python` | where the logic is read from: the [`.pl` programs](../src/models/deepchronos/programs/README.md) or [rules.py](../src/models/deepchronos/rules.py). The answers are the same |
 
 ## Training
@@ -101,6 +107,7 @@ Only for DeepChronos. Changing `--logic_leak` or `--logic_phase_by` needs a `--d
 | `--train_epochs` | a number, **50** | passes over the training windows |
 | `--train_batch_size` | a number, **64** | windows per training step |
 | `--train_learning_rate` | a number, **0.001** | size of the training steps (Adam) |
+| `--train_lstm_loss` | a number, **0** | only for DeepChronos. The LSTM learns from the error of the answer after the logic. With a weight above 0 it also learns from the error of its own answer, times the weight. It then keeps learning from the flows that the logic settles by itself |
 | `--train_seed` | a number, **123** | seed of the initial weights and of the order of the windows. Results are averaged over several seeds |
 | `--train_eval_batch_size` | a number, **1024** | windows per step of the test. It changes the memory needed, not the results |
 | `--train_device` | **`auto`**, `cuda`, `mps`, `cpu` | where the network runs. `auto` takes the first that exists: cuda, mps (Apple), cpu |
@@ -127,8 +134,14 @@ The command stops with a message that says what to change:
 | `--data_label_set corrected` with darpa | only ait has corrected labels |
 | `--data_history`, `--logic_*` with an `lstm_*` model | an LSTM alone has no logic, so nothing would use them |
 | `--logic_leak`, `--logic_phase_by`, `--data_history_delay` with `--data_history label` | the paper's flags come from the flow's own label: there is no past to delay, and only one phase is possible |
-| `--logic_leak anytime`, `--logic_phase_by signs` with darpa | its attack has no leak, and its signs are not written yet |
+| `--logic_leak anytime`, `--logic_signs v1` with darpa | its attack has no leak, and it only has the signs `v2` and `v2-adds` |
+| `--logic_signs v2` or `v2-adds` with ait, without `--logic_leak anytime` | these signs recognise the leak at any time |
+| `--logic_signs v2` or `v2-adds` with a `temp_context` model | they replace the rules of the paper, which those models add |
+| `--logic_signs v1` or `v2-adds` with `--logic_phase_by lstm` | there the LSTM names the phase, and only `v2` says which phases a flow can be of |
+| `--logic_test_signs` with `--logic_phase_by rules` | the rules have no signs to replace |
 | `--logic_phase_by lstm` with a `pretrained` model | the pretrained detector knows malicious, not the phases |
+| `--model_pretrained_net` with a model that is not `pretrained` | the others start from random weights |
+| `--train_lstm_loss` with an `lstm_*` model | its own error is already the only one |
 
 ## Many runs at once
 

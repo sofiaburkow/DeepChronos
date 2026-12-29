@@ -1,10 +1,12 @@
 """
-The settings of the attack history (docs/history_settings.md): history, history_delay, leak, phase_by.
+The settings of the attack history (docs/history_settings.md, docs/sharper_rules.md): history, history_delay, leak,
+phase_by, signs, test_signs.
 
 The history and the logic are compared with slow, plain implementations written here, then checked on the
 real scenarios (skipped when they are not built).
 """
 
+import json
 from itertools import product
 
 import numpy as np
@@ -12,18 +14,24 @@ import pandas as pd
 import pytest
 import torch
 
-from src.datasets import AITDataset, DARPADataset, get_dataset_class
+from src.datasets import AITDataset, DARPADataset, WindowBatcher, get_dataset_class
 from src.datasets.history import HISTORIES, appeared_before, known_at, phases_seen
 from src.models import DEEPCHRONOS_MODELS, import_model
 from src.models.deepchronos import LOGICS, PROGRAMS, RULES, build_deepchronos, program_file, query_loss
 from src.models.deepchronos.rules import LEAKS, PHASE_BY
 from src.run.history_settings import ROWS, study_run
-from src.run.train_and_test import run_name
+from src.run.train_and_test import main, run_name
 from src.utils.settings import PAPER_SETTINGS, get_arguments
+from src.utils.trainer import Trainer
 
 
 END = float("inf")
-SIGN_ATTRIBUTES = {"ait": ("large_upload", "long_query", "leak_pair", "from_victim"), "darpa": ()}
+SIGN_ATTRIBUTES = {
+    "ait": ("large_upload", "long_query", "leak_query", "no_size", "big_answer", "vpn_port", "scan", "leak_pair",
+            "exploit_pair", "from_victim", "to_victim", "to_attacker"),
+    "darpa": ("rsh_port", "no_answer", "long_session", "flood", "from_attacker", "to_attacker", "from_victim",
+              "to_victim"),
+}
 
 
 # ----------------------------------------------------------------------
@@ -151,8 +159,47 @@ def fits_rule(dataset: str, phase: int, a: dict) -> bool:
             4: telnet or (a["tcp"] and a["privileged_port"]), 5: not a["home_resp"]}[phase]
 
 
-def accepted_phases(dataset, logic, leak, phase_by, a: dict) -> set[int]:
+def signs_v2(dataset: str, a: dict) -> dict[int, bool]:
+    """Phase -> whether the flow has its sign, in plain Python. AIT: 34 is a request to the victim, exploit or cracking."""
+    inside = a["home_orig"] and a["home_resp"]
+    if dataset == "ait":
+        dns = a["udp"] and a["dns_port"]
+        return {1: dns and (a["leak_query"] or (a["leak_pair"] and a["no_size"])),
+                2: inside and ((a["udp"] and a["vpn_port"]) or a["scan"]),
+                3: a["phase2_seen"] and inside and a["tcp"] and a["https_port"] and a["large_upload"],
+                4: a["from_victim"] or (a["phase3_seen"] and a["tcp"] and a["to_attacker"]),
+                34: a["to_victim"]}
+    inbound, outbound = not a["home_orig"] and a["home_resp"], a["home_orig"] and not a["home_resp"]
+    sadmind = inbound and a["udp"] and (a["sadmind_port"] or a["non_privileged_port"])
+    shell = (a["from_victim"] and a["to_attacker"]) or (outbound and a["rsh_port"])
+    on_victim = inbound and a["to_victim"] and (a["long_session"] or not a["telnet_port"])
+    return {1: a["icmp"] and (inbound or outbound),
+            2: sadmind or (a["phase2_seen"] and outbound and a["icmp"]),
+            3: (sadmind and (a["phase3_seen"] or (a["non_privileged_port"] and a["no_answer"])))
+            or (a["phase2_seen"] and inbound and a["tcp"] and a["telnet_port"]),
+            4: a["tcp"] and (shell or on_victim),
+            5: a["phase4_seen"] and a["tcp"] and not inside and a["flood"]}
+
+
+def certain_v2(dataset: str, a: dict) -> bool:
+    """Whether the flow is an attack whatever the LSTM says (signs v2-adds), in plain Python."""
+    if dataset == "darpa":
+        return a["from_attacker"] or a["to_attacker"]
+    return ((a["udp"] and a["dns_port"] and a["leak_query"] and a["leak_pair"])
+            or (a["phase3_seen"] and a["tcp"] and a["to_attacker"]) or (a["exploit_pair"] and a["big_answer"]))
+
+
+def accepted_phases(dataset, logic, leak, phase_by, signs, a: dict) -> set[int]:
     """The phases that a malicious flow may have, in plain Python (one at most, except with phase_by="lstm")."""
+    if signs in ("v2", "v2-adds"):
+        has = signs_v2(dataset, a)
+        if dataset == "ait":
+            if has[1]:
+                return {1}
+            if has.pop(34):
+                has.update({3: True, 4: True} if phase_by == "lstm" else {4 if has[4] or a["phase4_seen"] else 3: True})
+        found = {p for p, there in has.items() if there}
+        return found if phase_by == "lstm" or not found else {max(found)}
     last = get_dataset_class(dataset).num_attack_phases
     sequence = list(range(2 if leak == "anytime" else 1, last + 1))
     seen = [p for p in sequence if a[f"phase{p}_seen"]]
@@ -178,24 +225,36 @@ def accepted_phases(dataset, logic, leak, phase_by, a: dict) -> set[int]:
     return {chosen} if chosen and fits[chosen] else set()
 
 
-CASES = [(d, logic, leak, by) for d, logic, leak, by in product(("ait", "darpa"), LOGICS, LEAKS, PHASE_BY)
+CASES = [(d, logic, leak, by, "v1" if by == "signs" else None)
+         for d, logic, leak, by in product(("ait", "darpa"), LOGICS, LEAKS, PHASE_BY)
          if d == "ait" or (leak == "first" and by != "signs")]
+CASES += [(d, "temp", leak, by, signs) for d, leak in (("ait", "anytime"), ("darpa", "first"))
+          for by, signs in (("signs", "v2"), ("signs", "v2-adds"), ("lstm", "v2"))]
 
 
-@pytest.mark.parametrize("dataset, logic, leak, phase_by", CASES)
-def test_logic_against_plain_python(dataset, logic, leak, phase_by):
-    """On every combination of the attributes that the logic uses."""
+def combinations(count: int) -> torch.Tensor:
+    """[N, count] of 0 and 1: every combination, or 2^14 random ones when there are more."""
+    if count <= 14:
+        return torch.tensor(list(product((0.0, 1.0), repeat=count)), dtype=torch.float64)
+    return torch.randint(0, 2, (2 ** 14, count), generator=torch.Generator().manual_seed(0)).double()
+
+
+@pytest.mark.parametrize("dataset, logic, leak, phase_by, signs", CASES)
+def test_logic_against_plain_python(dataset, logic, leak, phase_by, signs):
+    """On the combinations of the attributes that the logic uses."""
     names, phases = attribute_names(dataset), get_dataset_class(dataset).num_attack_phases
     model = build_deepchronos(dataset, logic, input_dim=3, num_classes=phases + 1, attribute_names=names,
-                              rules="python", history="network", leak=leak, phase_by=phase_by,
-                              signs="v1" if phase_by == "signs" else None).double()
+                              rules="python", history="network", leak=leak, phase_by=phase_by, signs=signs).double()
     used = model.columns.tolist()
-    rows = torch.zeros(2 ** len(used), len(names), dtype=torch.float64)
-    rows[:, used] = torch.tensor(list(product((0.0, 1.0), repeat=len(used))), dtype=torch.float64)
-    accepted = torch.zeros(len(rows), phases, dtype=torch.float64)
+    values = combinations(len(used))
+    rows = torch.zeros(len(values), len(names), dtype=torch.float64)
+    rows[:, used] = values
+    accepted, certain = torch.zeros(len(rows), phases, dtype=torch.float64), torch.zeros(len(rows), dtype=torch.bool)
     for i, row in enumerate(rows.bool().tolist()):
-        for p in accepted_phases(dataset, logic, leak, phase_by, dict(zip(names, row))):
+        a = dict(zip(names, row))
+        for p in accepted_phases(dataset, logic, leak, phase_by, signs, a):
             accepted[i, p - 1] = 1
+        certain[i] = signs == "v2-adds" and certain_v2(dataset, a)
     if phase_by != "lstm":
         assert (accepted.sum(dim=1) <= 1).all()
     assert (accepted.sum(dim=0) > 0).all()          # every phase is the answer somewhere
@@ -203,24 +262,26 @@ def test_logic_against_plain_python(dataset, logic, leak, phase_by):
     generator = torch.Generator().manual_seed(0)
     size = phases + 1 if phase_by == "lstm" else 2
     event = torch.rand(len(rows), size, dtype=torch.float64, generator=generator).softmax(dim=1)
-    attack = event[:, 1:]                           # P(malicious), or the probability of every phase
+    attack = event[:, 1:].clone()                   # P(malicious), or the probability of every phase
+    attack[certain] = 1
     expected = torch.cat([1 - (attack * accepted).sum(dim=1, keepdim=True), attack * accepted], dim=1)
     torch.testing.assert_close(model.classify(event, rows), expected, rtol=0, atol=1e-12)
 
 
-@pytest.mark.parametrize("dataset, logic, leak, phase_by", CASES)
-def test_the_program_gives_the_answers_of_the_python_rules(dataset, logic, leak, phase_by):
+@pytest.mark.parametrize("dataset, logic, leak, phase_by, signs", CASES)
+def test_the_program_gives_the_answers_of_the_python_rules(dataset, logic, leak, phase_by, signs):
     """The .pl file of every logic: same attributes, probabilities and gradients as rules.py."""
     names, num_classes = attribute_names(dataset), get_dataset_class(dataset).num_attack_phases + 1
     program, python = (build_deepchronos(dataset, logic, input_dim=3, num_classes=num_classes, attribute_names=names,
                                          rules=rules, history="network", leak=leak, phase_by=phase_by,
-                                         signs="v1" if phase_by == "signs" else None).double() for rules in RULES)
+                                         signs=signs).double() for rules in RULES)
     assert torch.equal(program.columns, python.columns)
 
     generator = torch.Generator().manual_seed(0)
     used = program.columns.tolist()
-    certain = torch.zeros(2 ** len(used), len(names), dtype=torch.float64)  # every combination of the used attributes
-    certain[:, used] = torch.tensor(list(product((0.0, 1.0), repeat=len(used))), dtype=torch.float64)
+    values = combinations(len(used))
+    certain = torch.zeros(len(values), len(names), dtype=torch.float64)
+    certain[:, used] = values
     for attributes in (certain, torch.rand(2000, len(names), dtype=torch.float64, generator=generator)):
         size = num_classes if phase_by == "lstm" else 2
         scores = torch.rand(len(attributes), size, dtype=torch.float64, generator=generator).softmax(dim=1)
@@ -237,8 +298,7 @@ def test_the_program_gives_the_answers_of_the_python_rules(dataset, logic, leak,
 
 def test_every_program_is_the_logic_of_some_settings():
     """One .pl file per logic, none missing and none that no option reaches."""
-    files = {program_file(d, logic, "network", leak, by, "v1" if by == "signs" else None)
-             for d, logic, leak, by in CASES}
+    files = {program_file(d, logic, "network", leak, by, signs) for d, logic, leak, by, signs in CASES}
     files |= {program_file(d, logic) for d, logic in product(("ait", "darpa"), LOGICS)}
     assert files == set(PROGRAMS.rglob("*.pl"))
     # a scenario without programs of its own uses those of all the scenarios
@@ -278,13 +338,17 @@ def test_the_lstm_learns_through_the_logic(phase_by):
 def test_wrong_settings_are_refused():
     names = attribute_names("ait")
 
-    def build(dataset="ait", **settings):
-        return build_deepchronos(dataset, "temp", 3, 5 if dataset == "ait" else 6, names,
+    def build(dataset="ait", logic="temp", **settings):
+        return build_deepchronos(dataset, logic, 3, 5 if dataset == "ait" else 6, names,
                                  **{"rules": "python", "history": "network", **settings})
     for wrong, message in [
         ({"history": "label", "leak": "anytime"}, "history of earlier"),
         ({"history": "label", "phase_by": "lstm"}, "history of earlier"), ({"phase_by": "signs", "signs": "v9"}, "v1"),
         ({"signs": "v1"}, "only for"), ({"dataset": "darpa", "leak": "anytime"}, "no leak"),
+        ({"phase_by": "lstm", "signs": "v1"}, "only for"), ({"phase_by": "signs", "signs": "v2"}, "leak='anytime'"),
+        ({"phase_by": "lstm", "signs": "v2-adds", "leak": "anytime"}, "only for phase_by='signs'$"),
+        ({"logic": "temp_context", "phase_by": "signs", "signs": "v2", "leak": "anytime"}, "temp_endtoend"),
+        ({"dataset": "darpa", "phase_by": "signs", "signs": "v1"}, "v2"),
         ({"leak": "last"}, "leak must be"), ({"phase_by": "me"}, "phase_by must be"),
     ]:
         with pytest.raises(ValueError, match=message):
@@ -295,13 +359,67 @@ def test_wrong_settings_are_refused():
     "--model lstm_multiclass --data_history network", "--data_history_delay 10", "--logic_leak anytime",
     "--logic_phase_by signs", "--data_history network --logic_phase_by signs --logic_signs v9",
     "--dataset darpa --data_history network --logic_leak anytime",
-    "--dataset darpa --data_history network --logic_phase_by signs",
+    "--dataset darpa --data_history network --logic_phase_by signs --logic_signs v1",
+    "--data_history network --logic_phase_by signs --logic_signs v2",
+    "--data_history network --logic_leak anytime --logic_phase_by lstm --logic_signs v1",
+    "--model deepchronos_temp_context_endtoend --data_history network --logic_leak anytime --logic_phase_by signs "
+    "--logic_signs v2",
     "--data_history network --logic_signs v1", "--data_history network --data_history_delay -1",
     "--model deepchronos_temp_pretrained --data_history network --logic_phase_by lstm",
+    "--logic_test_signs v2", "--data_history network --logic_leak anytime --logic_test_signs v2",
+    "--data_history network --logic_phase_by signs --logic_test_signs v2",
+    "--data_history network --logic_leak anytime --logic_phase_by signs --logic_test_signs v9",
+    "--data_history network --logic_leak anytime --logic_phase_by lstm --logic_test_signs v2-adds",
+    "--model lstm_multiclass --logic_test_signs v2",
 ])
 def test_wrong_options_are_refused(wrong):
     with pytest.raises(SystemExit):
         get_arguments(["--model", "deepchronos_temp_endtoend", *wrong.split()])
+
+
+def test_default_signs():
+    options = ["--model", "deepchronos_temp_endtoend", "--data_history", "network", "--logic_phase_by", "signs"]
+    assert get_arguments(options).signs == "v1"
+    assert get_arguments([*options, "--dataset", "darpa"]).signs == "v2"
+
+
+def test_the_same_signs_at_test_are_the_run_without_the_option():
+    options = ["--model", "deepchronos_temp_endtoend", "--data_history", "network", "--logic_leak", "anytime",
+               "--logic_phase_by", "signs", "--logic_test_signs"]
+    assert get_arguments([*options, "v1"]).test_signs is None
+    assert get_arguments([*options, "v2"]).test_signs == "v2"
+
+
+def test_other_signs_at_test_use_the_network_of_the_trained_run(tmp_path):
+    """The run with test_signs trains the other run if it is missing, never again, and only changes the logic."""
+    built(DARPADataset, "s1_inside", 10)
+    options = ["--dataset", "darpa", "--model", "deepchronos_temp_endtoend", "--data_history", "network",
+               "--logic_phase_by", "signs", "--train_epochs", "0", "--train_device", "cpu", "--output_dir", str(tmp_path)]
+    main([*options, "--logic_test_signs", "v2-adds"])
+    folder = tmp_path / "darpa/s1_inside/main_table/deepchronos_temp_endtoend"
+    trained = "deepchronos_temp_endtoend_base_w10_seed123_history-network_by-signs-v2_epochs-0"
+    tested = trained.replace("v2_", "v2_test-v2-adds_")
+    assert {f.stem for f in (folder / "metrics").iterdir()} == {trained, tested}
+    assert [f.stem for f in (folder / "models").iterdir()] == [trained]
+    assert json.loads((folder / f"configs/{tested}.json").read_text())["trained_net"].endswith(f"{trained}.pth")
+
+    # A mark on the weights shows that the next runs keep them, also with --output_overwrite
+    weights = torch.load(folder / f"models/{trained}.pth")
+    weights["network.classifier.2.bias"] += torch.tensor([1.0, -1.0])
+    torch.save(weights, folder / f"models/{trained}.pth")
+    main([*options, "--logic_test_signs", "v2-adds", "--output_overwrite"])
+    after = torch.load(folder / f"models/{trained}.pth")
+    assert all(torch.equal(after[key], weights[key]) for key in weights)
+
+    # Its answers are those of these weights with the logic v2-adds
+    data = DARPADataset(scenario="s1_inside", split="test", window_size=10, data_mode="deeplog", history="network")
+    model = build_deepchronos("darpa", "temp", data.num_features, data.num_classes, data.attribute_names,
+                              history="network", phase_by="signs", signs="v2-adds")
+    model.load_state_dict(weights)
+    answers = Trainer(model, None, None, torch.device("cpu")).predict(
+        WindowBatcher(data, 1024, torch.device("cpu"), sampling="sequential"))[1]
+    saved = np.load(folder / f"predictions/{tested}.npz")
+    assert (saved["y_pred"] == answers).all() and (answers > 0).any()
 
 
 def test_the_defaults_are_the_paper():
@@ -357,6 +475,95 @@ def test_signs_on_every_ait_scenario(scenario):
     phases = perfect_detector(data, leak="anytime", phase_by="signs", signs="v1")
     correct = [(phases[labels == p] == p).mean() for p in range(1, 5)]
     assert correct[0] > 0.93 and min(correct[1:3]) > 0.999 and correct[3] > 0.6
+
+
+@pytest.mark.parametrize("scenario", AITDataset.VALID_SCENARIOS)
+def test_signs_v2_on_every_ait_scenario(scenario):
+    """
+    They find the phase of nearly every attack flow, except some of the cracking: its first requests look like the
+    exploit. Of the benign flows, they accept few as an attack even when the LSTM calls all of them malicious, and
+    v2-adds calls few malicious on its own.
+    """
+    data = built(AITDataset, scenario, 100, label_set="corrected", history="network")
+    labels = data.labels.numpy()
+    settings = {"leak": "anytime", "phase_by": "signs"}
+    phases = perfect_detector(data, signs="v2", **settings)
+    correct = [(phases[labels == p] == p).mean() for p in range(1, 5)]
+    assert min(correct[:3]) > 0.96 and correct[3] > 0.59
+
+    def answers(signs, malicious):
+        model = build_deepchronos("ait", "temp", 3, 5, data.attribute_names, rules="python", history="network",
+                                  signs=signs, **settings)
+        with torch.no_grad():
+            event = torch.tensor([[1 - malicious, malicious]]).expand(len(data), -1)
+            return model.classify(event, data.attributes).argmax(dim=1).numpy()
+
+    assert (answers("v2", 1.0)[labels == 0] > 0).mean() < 0.08
+    assert (answers("v2", 0.0) == 0).all()
+    assert (answers("v2-adds", 0.0)[labels == 0] > 0).mean() < 0.001
+    assert (answers("v2-adds", 0.0)[labels == 1] == 1).mean() > 0.8
+
+
+@pytest.mark.parametrize("scenario", DARPADataset.VALID_SCENARIOS)
+def test_signs_v2_of_darpa(scenario):
+    data = built(DARPADataset, scenario, 10, history="network")
+    labels, phases = data.labels.numpy(), perfect_detector(data, phase_by="signs", signs="v2")
+    correct = [(phases[labels == p] == p).mean() for p in range(1, 6)]
+    assert min(correct) > 0.95
+
+
+def attributes_of(cls, flows: pd.DataFrame) -> pd.DataFrame:
+    """The attributes for the signs of a few invented flows."""
+    data = object.__new__(cls)
+    data.flow_meta, data.flow_phases, data.history_delay = flows, flows["phase"].to_numpy(), 0.0
+    data._flow_bytes = lambda column: flows[column].to_numpy()
+    return pd.DataFrame(data._sign_attributes())
+
+
+def test_attributes_of_the_ait_signs():
+    """The attack of santos in short, with the values that the signs look at."""
+    flows = pd.DataFrame([
+        # start, source, destination, protocol, port, sent, answered, connections, targets, phase
+        (10, "file server", "attacker", "udp", 53, 267, 0, 1, 1, 1),
+        (20, "file server", "attacker", "udp", 53, 0, 0, 1, 1, 1),
+        (30, "employee", "VPN server", "udp", 1194, 5000, 5000, 1, 1, 0),
+        (40, "attacker", "VPN server", "udp", 1194, 9000, 9000, 1, 1, 2),
+        (50, "VPN server", "web server", "tcp", 22, 0, 0, 101, 1, 2),
+        (51, "VPN server", "mail server", "tcp", 22, 0, 0, 5, 21, 2),
+        (60, "VPN server", "web server", "tcp", 443, 506567, 3000, 100, 20, 3),
+        (70, "VPN server", "web server", "tcp", 443, 700, 507000, 1, 1, 3),
+        (80, "web server", "attacker", "tcp", 9000, 700, 0, 1, 1, 4),
+        (90, "employee", "web server", "tcp", 443, 700, 507000, 1, 1, 0),
+    ], columns=["start_time", "src_ip", "dst_ip", "proto", "dport", "orig_bytes", "resp_bytes",
+                "connections_per_src_60s", "unique_targets_60s", "phase"])
+    flows["end_time"] = flows["start_time"]
+    a = attributes_of(AITDataset, flows)
+    expected = {"large_upload": [6], "long_query": [0, 2, 3, 6, 7, 8, 9], "leak_query": [0, 2, 3, 6, 7, 8, 9],
+                "no_size": [1, 4, 5], "big_answer": [7, 9], "vpn_port": [2, 3], "scan": [4, 5], "leak_pair": [1],
+                "exploit_pair": [7], "from_victim": [8], "to_victim": [7, 9],
+                "to_attacker": [8]}     # the attacker of the leak's end is not known before it enters the VPN
+    assert {name: np.flatnonzero(a[name]).tolist() for name in a} == expected
+    assert tuple(a) == SIGN_ATTRIBUTES["ait"]
+
+
+def test_attributes_of_the_darpa_signs():
+    flows = pd.DataFrame([
+        # start, source, destination, port, sent, answered, connections to dst, from src, local source, local dest, phase
+        (10, "attacker", "server", 0, 10, 10, 1, 1, "F", "T", 1),
+        (11, "router", "attacker", 8, 0, 0, 1, 1, "T", "F", 1),
+        (20, "customer", "server", 23, 300, 900, 1, 1, "F", "T", 0),
+        (30, "attacker", "server", 32773, 0, 0, 1, 1, "F", "T", 3),
+        (40, "server", "attacker", 514, 80, 50, 1, 1, "T", "F", 4),
+        (50, "forged", "target", 4047, 0, 0, 501, 1, "F", "F", 5),
+        (51, "target", "forged", 4047, 0, 0, 1, 501, "F", "F", 5),
+    ], columns=["start_time", "src_ip", "dst_ip", "dport", "orig_bytes", "resp_bytes", "connections_per_dst_60s",
+                "connections_per_src_60s", "local_orig", "local_resp", "phase"])
+    flows["end_time"] = flows["start_time"]
+    a = attributes_of(DARPADataset, flows)
+    expected = {"rsh_port": [4], "no_answer": [1, 3, 5, 6], "long_session": [2], "flood": [5, 6], "from_attacker": [3],
+                "to_attacker": [1, 4], "from_victim": [4], "to_victim": []}
+    assert {name: np.flatnonzero(a[name]).tolist() for name in a} == expected
+    assert tuple(a) == SIGN_ATTRIBUTES["darpa"]
 
 
 def test_a_leak_that_comes_last():

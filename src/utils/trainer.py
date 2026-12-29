@@ -76,6 +76,8 @@ class Trainer:
         loss_fn: loss(output, target).
         device: device of the model and of the batches.
         predict_fn: output -> predicted class (default: argmax over dim 1).
+        batch_loss: loss(model, *inputs, target) of a training batch, for a loss that needs more than the
+            output of the model (default: loss_fn(model(*inputs), target)).
     """
 
     def __init__(
@@ -85,6 +87,7 @@ class Trainer:
         loss_fn: Callable,
         device: torch.device,
         predict_fn: Optional[Callable] = None,
+        batch_loss: Optional[Callable] = None,
     ):
         """Move the model to the device; see the class for the arguments."""
         self.model = model.to(device)
@@ -92,6 +95,7 @@ class Trainer:
         self.loss_fn = loss_fn
         self.device = device
         self.predict_fn = predict_fn or (lambda output: output.argmax(dim=1))
+        self.batch_loss = batch_loss or (lambda model, *batch: loss_fn(model(*batch[:-1]), batch[-1]))
         self._wait_each_batch = device.type == "mps"
 
     def _end_batch(self):
@@ -106,7 +110,7 @@ class Trainer:
         n_batches = 0
         for *inputs, target in batches:
             self.optimizer.zero_grad(set_to_none=True)
-            loss = self.loss_fn(self.model(*inputs), target)
+            loss = self.batch_loss(self.model, *inputs, target)
             loss.backward()
             self.optimizer.step()
             total += loss.detach()

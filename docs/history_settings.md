@@ -8,14 +8,15 @@ The first word of an option says what it changes:
 | Options | Family | They decide | What stays the same |
 |---|---|---|---|
 | `--data_history`, `--data_history_delay` | data | what the model is told about the past of a flow (the flags) | the flows, their order and their labels |
-| `--logic_leak`, `--logic_phase_by`, `--logic_signs` | logic, a part of the model | how the flags and the answer of the LSTM become a phase | all the data, flags included |
+| `--logic_leak`, `--logic_phase_by`, `--logic_signs`, `--logic_test_signs` | logic, a part of the model | how the flags and the answer of the LSTM become a phase | all the data, flags included |
 
 For example, the dataset is the same with `--logic_leak anytime` and `--logic_leak first`, byte by byte. Only the
 question that the logic asks about it is different. [options.md](options.md) lists the options of every family.
 
 **Short answer.** For AIT use `--data_history network` (data) and `--logic_leak anytime --logic_phase_by signs`
 (model) with `deepchronos_temp_endtoend`: one history for the whole network, a leak that can come at any time, and
-signs that say when the attack moves on.
+signs that say when the attack moves on. Then test with sharper signs, `--logic_test_signs v2-adds`: they stop most
+false alarms and find attacks that the LSTM misses ([sharper_rules.md](sharper_rules.md)).
 
 ## Why not keep the paper's flags
 
@@ -99,9 +100,10 @@ more recon, or already the exploit?
 | `lstm` | the LSTM gives a probability to each phase, the logic accepts only recon or exploit | the more likely of the two |
 
 The signs `v1` are: recon = an attack flow that is not DNS; exploit = more than 100 KB sent to port 443; cracking =
-the source is a machine that received an exploit. To try others, write a function next to `ait_v1` in
-[rules.py](../src/models/deepchronos/rules.py), add it to `SIGNS` and pass its name with `--logic_signs` and
-`--logic_rules python`. Once they are worth keeping, write their `.pl` file: the tests ask for one per logic.
+the source is a machine that received an exploit. They only look at the first flow of a phase. The signs `v2` look at
+every flow, and refuse those without any: [sharper_rules.md](sharper_rules.md). To try others, write a function next
+to `ait_v1` or `ait_v2` in [rules.py](../src/models/deepchronos/rules.py), add it to `FIRST_FLOW` or `EVERY_FLOW`
+and pass its name with `--logic_signs` and `--logic_rules python`. Once they are worth keeping, write their `.pl` file: the tests ask for one per logic.
 
 ## What each setting changes
 
@@ -179,7 +181,7 @@ and rules).
   other flows of the same attack, so it already knows what each phase looks like.
 - **The recommended logic only names the phase, it refuses nothing**: 0 of 22,223 malicious answers (seed 123). The
   paper's rules do refuse (T+R with `network` and `anytime`: 3,083 of 25,561, and 3,074 of them were harmless), but
-  they never find the exploit. Sharper rules that do both are step 2.
+  they never find the exploit. The signs `v2` do both ([sharper_rules.md](sharper_rules.md)).
 - **The logic adds mistakes of its own.** One harmless DNS flow taken for the leak puts its two machines on the list
   of leaks, and days later about 47 recon flows between them are called leak. That is where the 50 come from.
 - **Macro F1 counts cracking as much as every other class**, with 10 flows. The recommended setting makes fewer
@@ -195,10 +197,12 @@ and rules).
 | ... and also refuses every false alarm: the best possible logic | 0.961 |
 
 So a better logic can pass the LSTM on santos, but only by about 2 points. The rest are attack flows that this LSTM
-misses: a logic that names or refuses cannot bring them back. It could only gain more by also training a better
-LSTM. What the logic adds must be shown on scenarios not seen in training (step 5).
+misses: a logic that names or refuses cannot bring them back. The signs `v2-adds` can, because they also call flows
+malicious on their own. Their gain shows on the scenarios not seen in training: 0.88, and 0.73 for the LSTM alone
+([sharper_rules.md](sharper_rules.md)).
 
-DARPA has no leak and no signs (T+R; its test split has only 6, 6, 10 and 6 flows in phases 1 to 4):
+DARPA has no leak, and its signs are in [sharper_rules.md](sharper_rules.md). Without them (T+R; the test split has only
+6, 6, 10 and 6 flows in phases 1 to 4):
 
 | `--data_history` | `--logic_phase_by` | True labels | Own answers |
 |---|---|---|---|
@@ -212,8 +216,8 @@ DARPA has no leak and no signs (T+R; its test split has only 6, 6, 10 and 6 flow
 ## What to use, and what to test
 
 **In practice**, one history for the whole network. It scores the same as the others and is the simplest: it needs
-no guess on which addresses belong to the same attacker. With DARPA use `--data_history network --logic_phase_by
-lstm`, until it has signs.
+no guess on which addresses belong to the same attacker. With DARPA use `--data_history network --logic_phase_by signs
+--logic_signs v2 --logic_test_signs v2-adds`.
 
 **In the paper**, four comparisons are enough:
 

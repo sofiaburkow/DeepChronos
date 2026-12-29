@@ -33,7 +33,7 @@ DeepChronos augments neural classifiers with symbolic constraints encoding multi
 | `src/run/` | main table, comparison of the history settings, single runs, figures |
 | `src/evaluation/`, `src/utils/` | metrics, training loop, checkpoints, settings |
 | `pretrained/` | the paper's detectors of malicious windows, where the `pretrained` models start from |
-| `docs/` | the [datasets](docs/datasets.md), the [options](docs/options.md) and the [attack history](docs/history_settings.md) |
+| `docs/` | the [datasets](docs/datasets.md), the [options](docs/options.md), the [attack history](docs/history_settings.md) and the [sharper rules](docs/sharper_rules.md) |
 | `reports/main_table/` | results and figures of this code, next to the paper's |
 | `reports/history_settings/` | results of the settings of the attack history |
 | `examples/` | `deeplog_toy.py`: a two-phase DeepChronos solved by DeepProbLog and by DeepLog, side by side |
@@ -104,7 +104,7 @@ DeepChronos comes in four models, `deepchronos_<logic>_<training>`:
   (ports, protocol, direction);
 - training `endtoend`: the LSTM is trained through the logic from random weights; `pretrained`: it
   starts from a detector of malicious windows, by default the one of the paper's runs (in
-  `pretrained/`; `--model_pretrained_net` of `src.run.train_and_test` sets another).
+  `pretrained/`; `--model_pretrained_net` of `src.run.train_and_test` sets another, or `trained` trains one).
 
 The logic programs (`src/models/deepchronos/programs/`) run on
 [DeepLog](https://pypi.org/project/pydeeplog/) and replace those written for DeepProbLog
@@ -129,9 +129,13 @@ uses it (its outputs end in `_pyrules`); the main table uses the `.pl` programs.
 
 In the paper, the phases seen before an attack flow come from the flow's own label. Two data settings of
 `src.run.train_and_test` (`--data_history` and `--data_history_delay`) take them from the earlier flows of the recording
-instead, and two logic settings (`--logic_leak` and `--logic_phase_by`) say what the logic does with them.
-[docs/history_settings.md](docs/history_settings.md) explains them with examples, results and which to use. The
+instead, and three logic settings (`--logic_leak`, `--logic_phase_by` and `--logic_signs`) say what the logic does with
+them. [docs/history_settings.md](docs/history_settings.md) explains them with examples, results and which to use. The
 defaults are the paper's.
+
+`--logic_signs v2` and `v2-adds` are the sharper rules: they describe every flow of a phase, so the logic can also
+refuse a false alarm, or find an attack that the LSTM missed. [docs/sharper_rules.md](docs/sharper_rules.md) explains
+each rule and what it brings.
 
 ```bash
 uv run python -m src.run.history_settings run --jobs 4 --train_device mps     # trains the comparison

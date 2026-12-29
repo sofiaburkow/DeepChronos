@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from src.datasets.base import AttackDataset, logger
+from src.datasets.history import appeared_before
 from src.datasets.preprocess.label_flows import label_darpa_flows
 from src.datasets.preprocess.pcap_to_zeek import process_darpa
 from src.datasets.preprocess.zeek_conn_to_csv import zeek_to_csv_darpa
@@ -31,6 +32,13 @@ class DARPADataset(AttackDataset):
     num_attack_phases = 5
     PORT_ATTRIBUTES = {"sadmind_port": (111, 111), "telnet_port": (23, 23),
                        "privileged_port": (0, 1023), "non_privileged_port": (1024, 65535)}
+
+    # For the signs of the attack (_sign_attributes), chosen on s1_inside and s1_dmz, two recordings of one attack.
+    # There the telnet logins that only test the break-in send 42 bytes, those of the install at least 217
+    LONG_SESSION = 100          # bytes
+    FLOOD = 500                 # connections in 60 s
+    RSH_PORTS = (512, 514)
+
     COMPROMISED_AFTER = 4       # phase 5 comes from forged addresses, which have no history of their own
 
     # https://archive.ll.mit.edu/ideval/data/2000/LLS_DDOS_1.0.html
@@ -107,6 +115,35 @@ class DARPADataset(AttackDataset):
     # ------------------------------------------------------------------
     # Context of the flows for the logic programs
     # ------------------------------------------------------------------
+
+    def _sign_attributes(self) -> dict[str, np.ndarray]:
+        """
+        Of the flow itself:
+            rsh_port        the destination port is one of the remote shell (RSH_PORTS)
+            no_answer       the destination sent nothing
+            long_session    the source sent more than LONG_SESSION bytes
+            flood           more than FLOOD connections to the destination, or from the source, in the last 60 s
+
+        From the attack flows in the history. The attacker is the outside machine of a sweep, a probe or a
+        break-in (phases 1 to 3), the victim the inside machine of a break-in:
+            from_attacker, to_attacker      the source, or the destination, is the attacker
+            from_victim, to_victim          the source, or the destination, is the victim
+        """
+        meta, known, phases = self.flow_meta, self._known_at(), self.flow_phases
+        start, source, target = meta["start_time"].to_numpy(float), meta["src_ip"].to_numpy(), meta["dst_ip"].to_numpy()
+        port = meta["dport"].to_numpy()
+        inbound = ((meta["local_orig"].astype(str) == "F") & (meta["local_resp"].astype(str) == "T")).to_numpy()
+        attacks, breaks_in = inbound & (phases >= 1) & (phases <= 3), inbound & (phases == 3)
+        return {
+            "rsh_port": (port >= self.RSH_PORTS[0]) & (port <= self.RSH_PORTS[1]),
+            "no_answer": self._flow_bytes("resp_bytes") == 0,
+            "long_session": self._flow_bytes("orig_bytes") > self.LONG_SESSION,
+            "flood": (meta[["connections_per_dst_60s", "connections_per_src_60s"]].max(axis=1) > self.FLOOD).to_numpy(),
+            "from_attacker": appeared_before(source, start, source[attacks], known[attacks]),
+            "to_attacker": appeared_before(target, start, source[attacks], known[attacks]),
+            "from_victim": appeared_before(source, start, target[breaks_in], known[breaks_in]),
+            "to_victim": appeared_before(target, start, target[breaks_in], known[breaks_in]),
+        }
 
     def _phase_flags(self) -> np.ndarray:
         """

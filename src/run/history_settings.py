@@ -1,6 +1,6 @@
 """
-Comparison of the settings of the attack history (docs/history_settings.md): history, history_delay, leak
-and phase_by of the deepchronos models, one at a time and together.
+Comparison of the settings of the attack history (docs/history_settings.md): history, history_delay, leak,
+phase_by, signs and test_signs of the deepchronos models, one at a time and together.
 
     uv run python -m src.run.history_settings run --jobs 4 --train_device mps
     uv run python -m src.run.history_settings status
@@ -76,20 +76,32 @@ ROWS = [
     # ... and whose history again, with the leak apart and the signs
     Row("ait", T, {"history": "address", "leak": "anytime", **SIGNS}),
     Row("ait", T, {"history": "linked", "leak": "anytime", **SIGNS}),
-    # DARPA has no leak and no signs
+    # The sharper signs, for every flow of a phase (docs/sharper_rules.md)
+    Row("ait", T, {"history": "network", "leak": "anytime", "phase_by": "signs", "signs": "v2"}),
+    Row("ait", T, {"history": "network", "leak": "anytime", "phase_by": "signs", "signs": "v2-adds"}),
+    Row("ait", T, {"history": "network", "leak": "anytime", "phase_by": "lstm", "signs": "v2"}),
+    # ... only at test, with the networks trained above
+    Row("ait", T, {"history": "network", "leak": "anytime", **SIGNS, "test_signs": "v2"}),
+    Row("ait", T, {"history": "network", "leak": "anytime", **SIGNS, "test_signs": "v2-adds"}),
+    Row("ait", T, {"history": "network", "leak": "anytime", **LSTM, "test_signs": "v2"}),
+    # DARPA has no leak
     Row("darpa", TR), Row("darpa", "lstm_multiclass"),
     Row("darpa", TR, {"history": "address"}),
     Row("darpa", TR, {"history": "linked"}),
     Row("darpa", TR, {"history": "network"}),
     Row("darpa", TR, {"history": "network", "history_delay": END}),
     Row("darpa", TR, {"history": "network", **LSTM}),
+    Row("darpa", T, {"history": "network", "phase_by": "signs", "signs": "v2"}),
+    Row("darpa", T, {"history": "network", "phase_by": "signs", "signs": "v2-adds"}),
+    Row("darpa", T, {"history": "network", "phase_by": "lstm", "signs": "v2"}),
+    Row("darpa", T, {"history": "network", "phase_by": "signs", "signs": "v2", "test_signs": "v2-adds"}),
 ]
 
 
-def study_run(row: Row, seed: int, experiment_dir) -> Run:
+def study_run(row: Row, seed: int, experiment_dir, epochs: int = 50) -> Run:
     """The run of a row with one seed: its name, its folder and the options that train it."""
     label_set = LABELS[row.dataset]
-    name = run_name(row.model, DEFAULT_WINDOW[row.dataset], seed, label_set=label_set, **row.settings)
+    name = run_name(row.model, DEFAULT_WINDOW[row.dataset], seed, label_set=label_set, epochs=epochs, **row.settings)
     options = [FLAGS["dataset"], row.dataset, FLAGS["model"], row.model, FLAGS["seed"], str(seed),
                FLAGS["label_set"], label_set, FLAGS["study"], row.study]
     for setting, value in row.changes.items():
@@ -101,14 +113,14 @@ def study_runs(args):
     """All the rows of a seed first, so that the partial results of a stopped study compare them."""
     for seed, row in product(args.seeds, ROWS):
         if row.dataset in args.datasets:
-            yield study_run(row, seed, args.experiment_dir)
+            yield study_run(row, seed, args.experiment_dir, args.epochs)
 
 
 def summarize(args):
     """Mean over the finished seeds: the metrics of the main table and the recall of every phase."""
     tables = []
     for number, row in enumerate(ROWS):
-        runs = [r for r in (study_run(row, seed, args.experiment_dir) for seed in args.seeds) if r.done]
+        runs = [r for r in (study_run(row, seed, args.experiment_dir, args.epochs) for seed in args.seeds) if r.done]
         if row.dataset not in args.datasets or not runs:
             continue
         metrics = [json.loads((r.out_dir / "metrics" / f"{r.name}.json").read_text()) for r in runs]
@@ -119,6 +131,7 @@ def summarize(args):
             "Dataset": row.dataset, "Logic": logic, "History": settings["history"],
             "Known after": "end" if settings["history_delay"] == END else settings["history_delay"],
             "Leak": settings["leak"] if row.dataset == "ait" else "", "Phase by": settings["phase_by"],
+            "Signs": settings["signs"] or "", "Test signs": settings["test_signs"] or settings["signs"] or "",
         }.items()):
             table.insert(position, column, value)
         for phase in (c for c in metrics[0]["classes"] if c != "benign"):
@@ -129,8 +142,8 @@ def summarize(args):
         return
     table = pd.concat(tables, ignore_index=True)
     table = table[[c for c in table.columns if c in ("Dataset", "Logic", "History", "Known after", "Leak", "Phase by",
-                                                     "Runs", "Macro F1", "Macro F1 Std", "False Alarm Rate",
-                                                     "Detection Rate") or c.startswith("Recall")]]
+                                                     "Signs", "Test signs", "Runs", "Macro F1", "Macro F1 Std",
+                                                     "False Alarm Rate", "Detection Rate") or c.startswith("Recall")]]
     out = PATH_REPO / "reports" / STUDY / "results.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
     table.to_csv(out, index=False)

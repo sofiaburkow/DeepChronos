@@ -16,22 +16,26 @@ The family is part of the name on the command line only: in the code, `--logic_l
 import argparse
 from pathlib import Path
 
-from src.models import ALLOWED_MODELS
+from src.models import ALLOWED_MODELS, DEEPCHRONOS_MODELS
 from .variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER, DEFAULT_PRETRAINED_FOLDER
 
 
 # Main-table configuration of the paper (window sizes selected by the ablation study)
 DEFAULT_SCENARIO = {"ait": "santos", "darpa": "s1_inside"}
 DEFAULT_WINDOW = {"ait": 100, "darpa": 10}
+# How the paper trains every model
+PAPER_TRAINING = {"learning_rate": 1e-3, "epochs": 50, "batch_size": 64, "lstm_loss": 0.0}
 # Detector of malicious windows that the paper's pretrained models start from (src/deepproblog/pretrain.py)
 PAPER_PRETRAINED_NET = {
     "ait": "ait_santos_w100.pth",
     "darpa": "darpa_s1_inside_w10.pth",
 }
+TRAINED = Path("trained")  # --model_pretrained_net trained: the detector of this code, not a file
 
 
 # Settings of the attack history (data) and of the logic (model) of DeepChronos, with the values of the paper
-PAPER_SETTINGS = {"history": "label", "history_delay": 0.0, "leak": "first", "phase_by": "rules", "signs": None}
+PAPER_SETTINGS = {"history": "label", "history_delay": 0.0, "leak": "first", "phase_by": "rules", "signs": None,
+                  "test_signs": None}
 
 
 # Name of every setting in the code -> its option on the command line
@@ -56,11 +60,13 @@ FLAGS = {
     "leak": "--logic_leak",
     "phase_by": "--logic_phase_by",
     "signs": "--logic_signs",
+    "test_signs": "--logic_test_signs",
     # training
     "batch_size": "--train_batch_size",
     "eval_batch_size": "--train_eval_batch_size",
     "learning_rate": "--train_learning_rate",
     "epochs": "--train_epochs",
+    "lstm_loss": "--train_lstm_loss",
     "seed": "--train_seed",
     "device": "--train_device",
     "num_threads": "--train_num_threads",
@@ -81,6 +87,14 @@ def seconds(value: str) -> float:
     number = float("inf") if value == "end" else float(value)
     if not number >= 0:
         raise ValueError(f"{value} is less than 0")
+    return number
+
+
+def weight(value: str) -> float:
+    """A number that is not negative."""
+    number = float(value)
+    if not 0 <= number < float("inf"):
+        raise ValueError(f"{value} is not a weight")
     return number
 
 
@@ -115,10 +129,12 @@ def build_parser() -> argparse.ArgumentParser:
                     "or at its end")
     model = parser.add_argument_group("model")
     add_option(model, "model", default="lstm_multiclass", choices=list(ALLOWED_MODELS),
-               help="an LSTM alone, or deepchronos_<logic>_<training> (see README.md)")
-    add_option(model, "pretrained_net", type=Path, default=None,
+               help="an LSTM alone, or deepchronos_<logic>_<training> (see README.md). lstm_detector only tells "
+                    "malicious from benign: it is the start of the deepchronos_*_pretrained models")
+    add_option(model, "pretrained_net", type=Path, default=None, metavar="{trained,FILE}",
                help="initial weights of the LSTM of the deepchronos_*_pretrained models, a detector of "
-                    "malicious windows; default: the one of the paper's runs, in pretrained/")
+                    "malicious windows. Default: the one of the paper's runs, in pretrained/. trained: the "
+                    "lstm_detector with the same data and seed, trained first as in the paper if it does not exist")
     logic = parser.add_argument_group(
         "model: logic of DeepChronos", "how the logic turns the flags and the verdict of the LSTM into a phase. "
                                        "The data stay the same")
@@ -128,17 +144,27 @@ def build_parser() -> argparse.ArgumentParser:
     add_option(logic, "leak", default="first", choices=["first", "anytime"],
                help="ait: the leak is the first phase of the attack (default), or can come at any time")
     add_option(logic, "phase_by", default="rules", choices=["rules", "signs", "lstm"],
-               help="what chooses between the current phase and the next one: the rules of the phases "
-                    "(default), a set of signs, or the LSTM, which then scores every phase")
+               help="what chooses the phase of an attack flow: the rules of the phases (default), a set of signs, "
+                    "or the LSTM, which then scores every phase")
     add_option(logic, "signs", default=None,
-               help="name of the set of signs (SIGNS in src/models/deepchronos/rules.py), default: v1")
+               help="the set of signs (src/models/deepchronos/rules.py). v1 (ait, its default): what the first flow of "
+                    "a phase looks like. v2 (darpa's default): what every flow of a phase looks like, the others are "
+                    "benign; also with phase_by lstm. v2-adds: as v2, and the most typical flows are attacks even if "
+                    "the LSTM says benign")
+    add_option(logic, "test_signs", default=None,
+               help="another set of signs for the test only (default: the same as in training). The network is the one "
+                    "of the run without this option, trained first if it does not exist yet")
     training = parser.add_argument_group("training")
-    add_option(training, "batch_size", type=int, default=64, help="windows per training step")
+    add_option(training, "batch_size", type=int, default=PAPER_TRAINING["batch_size"], help="windows per training step")
     add_option(training, "eval_batch_size", type=int, default=1024,
                help="batch size of the test predictions; it does not change them, only the memory "
                     "(AIT ensemble on MPS: 1.45 GB with 1024, 2.9 GB with 4096, at the same speed)")
-    add_option(training, "learning_rate", type=float, default=1e-3, help="of the Adam optimizer")
-    add_option(training, "epochs", type=int, default=50, help="passes over the training windows")
+    add_option(training, "learning_rate", type=float, default=PAPER_TRAINING["learning_rate"],
+               help="of the Adam optimizer")
+    add_option(training, "epochs", type=int, default=PAPER_TRAINING["epochs"], help="passes over the training windows")
+    add_option(training, "lstm_loss", type=weight, default=PAPER_TRAINING["lstm_loss"], metavar="WEIGHT",
+               help="deepchronos: weight of the error of the LSTM's own answer, added to the error of the answer after "
+                    "the logic. Default: 0, only the answer after the logic counts, as in the paper")
     add_option(training, "seed", type=int, default=123, help="seed of model init and sampling")
     add_option(training, "device", default="auto", help="auto (cuda > mps > cpu), cuda, mps or cpu")
     add_option(training, "num_threads", type=int, default=None, help="CPU threads used by torch")
@@ -147,7 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
                help="folder of the results: <dir>/<dataset>/<scenario>/<study>/<model>/ (default: experiments/)")
     add_option(outputs, "study", default="main_table", help="name of the group of runs, a folder of the results")
     add_option(outputs, "overwrite", action="store_true",
-               help="discard the results and the checkpoint of this run, and train from scratch")
+               help="discard the results and the checkpoint of this run, and train from scratch (with "
+                    "--logic_test_signs: test again, without training)")
     return parser
 
 
@@ -168,21 +195,27 @@ def get_arguments(argv=None) -> argparse.Namespace:
         if changed and args.history == "label":
             parser.error(f"{', '.join(changed)}: needs {FLAGS['history']} address, linked or network")
         args.rules = args.rules or "pl"
-        if args.phase_by == "signs":
-            args.signs = args.signs or "v1"
-        elif args.signs:
-            parser.error(f"{FLAGS['signs']} is only for {FLAGS['phase_by']} signs")
         if args.phase_by == "lstm" and args.model.endswith("_pretrained"):
             parser.error(f"{FLAGS['phase_by']} lstm has no pretrained detector: it scores the phases, not malicious")
-        from src.models.deepchronos.rules import check_settings     # it loads DeepLog, which an LSTM does not need
+        from src.models.deepchronos.rules import SIGNS, check_settings  # it loads DeepLog, an LSTM does not need it
 
+        if args.phase_by == "signs":
+            args.signs = args.signs or SIGNS[args.dataset][0]
+        if args.test_signs and args.phase_by == "rules":
+            parser.error(f"{FLAGS['test_signs']}: needs {FLAGS['phase_by']} signs or lstm")
+        if args.test_signs == args.signs:       # nothing changes at test
+            args.test_signs = None
         try:
-            check_settings(args.dataset, args.history, args.leak, args.phase_by, args.signs)
+            logic = "temp_context" if "_context_" in args.model else "temp"
+            for signs in [args.signs] + [args.test_signs] * bool(args.test_signs):
+                check_settings(args.dataset, args.history, args.leak, args.phase_by, signs, logic)
         except ValueError as error:
             parser.error(f"{', '.join(changed)}: {error}")
     elif args.rules or changed:
         parser.error(f"{', '.join([FLAGS['rules']] * bool(args.rules) + changed)}: only for the deepchronos models, "
                      f"not {args.model}")
+    if args.lstm_loss and args.model not in DEEPCHRONOS_MODELS:
+        parser.error(f"{FLAGS['lstm_loss']} is only for the deepchronos models, not {args.model}")
     if args.model.endswith("_pretrained"):
         args.pretrained_net = args.pretrained_net or DEFAULT_PRETRAINED_FOLDER / PAPER_PRETRAINED_NET[args.dataset]
     elif args.pretrained_net:

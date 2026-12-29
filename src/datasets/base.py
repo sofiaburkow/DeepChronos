@@ -27,7 +27,8 @@ Directory layout, per scenario:
         all_flows_labeled.csv                  labeled flows
         all_flows_behavioral.csv               labeled flows + behavioral features
         processed/flows_meta.pkl               per-flow labels + logic features (sorted)
-        processed/orig_bytes.npy               per-flow bytes sent by the source (sorted), made on first use
+        processed/orig_bytes.npy, resp_bytes.npy   per-flow bytes sent by the source, and by the destination
+                                               (sorted), made on first use
         processed/<feature_group>/features.npy per-flow network input (float32)
         processed/<feature_group>/feature_names.json, transform.joblib
         processed/w<window>/split_r<ratio>_s<seed>.npz   window start indices per split
@@ -178,7 +179,6 @@ class AttackDataset(Dataset, ABC):
         self.behavioral_path = self.data_scenario_path / "all_flows_behavioral.csv"
         self.processed_path = self.data_scenario_path / "processed"
         self.meta_path = self.processed_path / "flows_meta.pkl"
-        self.orig_bytes_path = self.processed_path / "orig_bytes.npy"
         self.feature_path = self.processed_path / self.feature_group
         self.split_path = (
             self.processed_path / f"w{self.window_size}" / f"split_r{self.split_ratio}_s{self.seed}.npz"
@@ -355,12 +355,16 @@ class AttackDataset(Dataset, ABC):
         replace_atomically(self.meta_path, lambda tmp: df[columns].to_pickle(tmp))
         logger.info(f"[{self.dataset_name}] Saved per-flow metadata to {self.meta_path}")
 
-    def _orig_bytes(self) -> np.ndarray:
-        """Bytes that the source of every flow sent, in the order of flows_meta.pkl (0 where Zeek has no count)."""
-        if not self.orig_bytes_path.exists():
-            sent = pd.to_numeric(self.load_behavioral_features()["orig_bytes"], errors="coerce").fillna(0)
-            replace_atomically(self.orig_bytes_path, lambda tmp: np.save(tmp, sent.to_numpy(dtype=np.int64)))
-        return np.load(self.orig_bytes_path)
+    def _flow_bytes(self, column: str) -> np.ndarray:
+        """
+        Bytes that the source ("orig_bytes") or the destination ("resp_bytes") of every flow sent, in the order
+        of flows_meta.pkl (0 where Zeek has no count).
+        """
+        path = self.processed_path / f"{column}.npy"
+        if not path.exists():
+            sent = pd.to_numeric(self.load_behavioral_features()[column], errors="coerce").fillna(0)
+            replace_atomically(path, lambda tmp: np.save(tmp, sent.to_numpy(dtype=np.int64)))
+        return np.load(path)
 
     def _transform_flows(self, df: pd.DataFrame, pipeline=None):
         """Network input features of every flow: MinMax (numeric) + one-hot (categorical)."""

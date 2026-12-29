@@ -11,7 +11,8 @@ from src.utils.settings import FLAGS, build_parser, get_arguments
 from src.utils.variables import PATH_REPO
 
 TEXTS = [PATH_REPO / name for name in (
-    "README.md", "docs/options.md", "docs/history_settings.md", "docs/datasets.md", "src/datasets/README.md",
+    "README.md", "docs/options.md", "docs/history_settings.md", "docs/sharper_rules.md",
+    "docs/datasets.md", "src/datasets/README.md",
     "src/models/deepchronos/programs/README.md")]
 # The original code of the paper is left as it was
 ORIGINAL = ("src/deepproblog", "src/baselines", "src/networks", "src/feature_engineering", "src/flow_processing",
