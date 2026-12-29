@@ -1,3 +1,5 @@
+"""Behavioral features: what the source and the destination of a flow did in the last 60 seconds."""
+
 from pathlib import Path
 import argparse
 import pandas as pd

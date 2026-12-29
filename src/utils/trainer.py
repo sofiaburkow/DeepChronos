@@ -46,6 +46,7 @@ def get_device(preference: str = "auto") -> torch.device:
 
 
 def synchronize(device: torch.device):
+    """Wait until the GPU has finished its work, for correct times; nothing to do on the CPU."""
     if device.type == "cuda":
         torch.cuda.synchronize()
     elif device.type == "mps":
@@ -54,6 +55,12 @@ def synchronize(device: torch.device):
 
 @dataclass
 class TrainingHistory:
+    """
+    What happened in a training, one value per epoch: losses and time in seconds.
+
+    stopped_epoch is set by early stopping; resumed_at lists the epochs from which a stopped
+    training continued.
+    """
     train_loss: list[float] = field(default_factory=list)
     val_loss: list[float] = field(default_factory=list)
     epoch_time: list[float] = field(default_factory=list)
@@ -79,6 +86,7 @@ class Trainer:
         device: torch.device,
         predict_fn: Optional[Callable] = None,
     ):
+        """Move the model to the device; see the class for the arguments."""
         self.model = model.to(device)
         self.optimizer = optimizer
         self.loss_fn = loss_fn
@@ -92,6 +100,7 @@ class Trainer:
             torch.mps.synchronize()
 
     def train_epoch(self, batches: Iterable) -> float:
+        """Train on every batch once; returns the mean loss of the batches."""
         self.model.train()
         total = torch.zeros((), device=self.device)
         n_batches = 0
@@ -107,6 +116,7 @@ class Trainer:
 
     @torch.no_grad()
     def evaluate_loss(self, batches: Iterable) -> float:
+        """Mean loss of the batches, without training."""
         self.model.eval()
         total = torch.zeros((), device=self.device)
         n_batches = 0

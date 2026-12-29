@@ -150,24 +150,30 @@ class _RemoteFile(io.RawIOBase):
     """Read-only file on a web server, for zipfile to read the index of an archive."""
 
     def __init__(self, url: str):
+        """Ask the server for the size of the file."""
         self.url, self.position = url, 0
         self.size = _get_range(url, 0, 0)[1]
 
     def readable(self):
+        """Always: the file is read-only."""
         return True
 
     def seekable(self):
+        """Always: any part of the file can be requested."""
         return True
 
     def tell(self):
+        """Position of the next byte to read."""
         return self.position
 
     def seek(self, offset, whence=io.SEEK_SET):
+        """Move to another position, without any request to the server."""
         start = {io.SEEK_SET: 0, io.SEEK_CUR: self.position, io.SEEK_END: self.size}[whence]
         self.position = start + offset
         return self.position
 
     def readinto(self, buffer):
+        """Request the bytes that fill the buffer, and move past them."""
         last = min(self.position + len(buffer), self.size) - 1
         if last < self.position:
             return 0
@@ -181,6 +187,7 @@ class CaptureArchive:
     """The captures in the zip archive of a scenario, given as a path or as a URL."""
 
     def __init__(self, source: Union[str, Path]):
+        """Read the index of the archive: a path is a local file, a string is a URL."""
         self.url = None if isinstance(source, Path) else source
         file = open(source, "rb") if self.url is None else io.BufferedReader(_RemoteFile(self.url), 2**20)
         self.zip = zipfile.ZipFile(file)
@@ -221,6 +228,7 @@ class CaptureArchive:
         return in_packet_order(list(entries))
 
     def _extract(self, entry: zipfile.ZipInfo, destination: Path):
+        """Write one capture to destination, checked against the checksum in the archive."""
         if self.url is None:
             with self.zip.open(entry) as source, open(destination, "wb") as out:
                 shutil.copyfileobj(source, out, 2**20)      # zipfile checks the checksum

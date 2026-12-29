@@ -1,3 +1,9 @@
+"""
+Evaluation of the original code (DeepProbLog models and LSTMs), kept for src/deepproblog.
+
+Our runs are evaluated by src/evaluation/report.py.
+"""
+
 from collections import Counter
 import time 
 from typing import List

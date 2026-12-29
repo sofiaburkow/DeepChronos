@@ -131,7 +131,7 @@ def test_runs_on_different_labels_have_different_names():
     assert run_name("m", 10, 1, rules="python", label_set="corrected") == "m_base_w10_seed1_pyrules_corrected"
     assert get_arguments([]).label_set == "original"
     with pytest.raises(SystemExit):
-        get_arguments(["--dataset", "darpa", "--label_set", "corrected"])
+        get_arguments(["--dataset", "darpa", "--data_label_set", "corrected"])
 
 
 def test_unknown_label_sets_are_refused(tmp_path):

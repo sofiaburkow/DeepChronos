@@ -1,8 +1,19 @@
+"""The flow features: which ones exist, and which groups of them a network can take as input."""
 
 from dataclasses import dataclass
 
 @dataclass
 class FeatureSpec:
+    """
+    The names of all flow features, by kind.
+
+    Attributes:
+        flow_features: what Zeek records about the flow itself (bytes, packets, duration, ...).
+        behavioral_features: counts over the recent flows of its two addresses.
+        port_features: the ports.
+        rule_features: what the logic looks at: addresses, ports, protocol and direction.
+        metadata_features: position and start time of the flow, never an input of the network.
+    """
     flow_features: list[str]
     behavioral_features: list[str]
     port_features: list[str]
@@ -97,12 +108,14 @@ class _FeatureGroups:
     _aliases = {"flow_only": "flowonly", "port_aware": "portaware"}
 
     def canonical(self, name: str) -> str:
+        """The name of a group without its aliases: "flow_only" is "flowonly"."""
         name = self._aliases.get(name, name)
         if name not in self._groups:
             raise ValueError(f"Unknown feature group {name!r}, expected one of {list(self._groups)}")
         return name
 
     def features(self, name: str) -> list[str]:
+        """The names of the features in a group."""
         return list(self._groups[self.canonical(name)])
 
 

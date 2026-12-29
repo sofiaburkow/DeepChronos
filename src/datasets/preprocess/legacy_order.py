@@ -54,6 +54,7 @@ KEY_COLUMNS = [
 
 
 def reference_path(dataset: str, scenario: str) -> Path:
+    """The file with the original order of the flows of a scenario that start at the same time."""
     return REFERENCE_DIR / f"{dataset}_{scenario}_tie_order.csv.gz"
 
 

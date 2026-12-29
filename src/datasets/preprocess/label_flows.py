@@ -1,3 +1,10 @@
+"""
+Labels for the flows of Zeek.
+
+AIT: a flow takes the label of the netflow (tstat CSVs of the AIT authors) with the same
+addresses, ports and times. DARPA: a flow takes the phase in whose capture it also appears.
+"""
+
 import hashlib
 import pandas as pd
 import argparse
@@ -34,7 +41,7 @@ def clean_tstat_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def rename_tstat_columns(df):
-
+    """Give the addresses and ports of the netflows the names that the Zeek flows use."""
     df_renamed = df.rename(columns={
         "c_ip": "src_ip",
         "s_ip": "dst_ip",
@@ -78,6 +85,7 @@ def normalize_tstat_times(df):
 
 
 def compute_hash(df: pd.DataFrame, columns: list) -> pd.Series:
+    """One hash per row over the given columns, to match rows of two tables by equal values."""
     return (
         df[columns]
         .astype(str)
@@ -87,7 +95,18 @@ def compute_hash(df: pd.DataFrame, columns: list) -> pd.Series:
 
 
 def build_labels(labels_dir: Path, base_cols: list, output_dir: Path):
+    """
+    Load the netflows of a scenario, with the hashes that match them to the Zeek flows.
 
+    Args:
+        labels_dir: folder of the tstat CSVs.
+        base_cols: columns that identify a connection (addresses and ports).
+        output_dir: folder where the netflows are saved as all_netflows.csv.
+
+    Returns:
+        The netflows with three hashes, over base_cols and the times rounded to the second: start
+        and end (flow_hash), only start (start_hash), only end (end_hash).
+    """
     label_files = [
         "tcp_complete.csv",
         "tcp_nocomplete.csv",
@@ -289,7 +308,12 @@ def label_darpa_flows(
         out_dir: Path, 
         overwrite: bool
         ):
+    """
+    Add the attack phase to the flows of DARPA and save them as out_dir/all_flows_labeled.csv.
 
+    A flow of the full capture is of phase i if the same flow is in the capture of phase i, and
+    benign (0) if it is in none. An existing output is kept unless overwrite is set.
+    """
     # Load full flow dataset (which contains all flows, both attack and benign)
     all_flows_file = flows_dir / "all_flows.csv"
     if not all_flows_file.exists():
@@ -341,7 +365,7 @@ def label_darpa_flows(
 
 
 def main(dataset: str, scenario: str, overwrite: bool):
-    
+    """Label the flows of one scenario (command line)."""
     base_dir = Path("data/interim") / dataset / scenario
     flows_dir = base_dir / "flows_unlabeled"
     flows_labeled_dir = base_dir / "flows_labeled"

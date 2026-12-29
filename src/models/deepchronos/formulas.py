@@ -27,15 +27,19 @@ class Formula:
     attributes: frozenset   # the names it uses
 
     def __and__(self, other):
+        """a & b: both are true."""
         return Formula(BinaryOp("and", self.node, other.node), self.attributes | other.attributes)
 
     def __or__(self, other):
+        """a | b: at least one is true."""
         return Formula(BinaryOp("or", self.node, other.node), self.attributes | other.attributes)
 
     def __invert__(self):
+        """~a: a is false."""
         return Formula(UnaryOp("not", self.node), self.attributes)
 
     def __bool__(self):  # Python calls it for `a and b`, which would silently drop a
+        """An error: `and`, `or` and `not` do not build formulas."""
         raise TypeError("Write formulas with &, | and ~, not with and, or and not")
 
 
@@ -43,6 +47,7 @@ class Flow:
     """The flow that the rules talk about: flow.tcp, flow.home_orig, flow.malicious, flow.seen(1), ..."""
 
     def __getattr__(self, name: str) -> Formula:
+        """The statement that the flow has this attribute."""
         if name.startswith("_"):
             raise AttributeError(name)
         return Formula(Atom(with_structure(("=", (f"V_{name}",), ("true",)), "boolean")), frozenset([name]))
@@ -53,10 +58,12 @@ class Flow:
 
 
 def all_of(formulas) -> Formula:
+    """All the formulas are true."""
     return reduce(and_, formulas)
 
 
 def any_of(formulas) -> Formula:
+    """At least one of the formulas is true."""
     return reduce(or_, formulas)
 
 

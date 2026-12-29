@@ -126,6 +126,7 @@ def _copied_from(flows: pd.DataFrame, originals: pd.DataFrame) -> pd.Series:
 
 
 def _single(values: pd.Series, what: str) -> str:
+    """The value that all rows share; an error if there is more than one (what: its name in the error)."""
     if values.nunique() != 1:
         raise ValueError(f"Expected one {what}, found {values.value_counts().head().to_dict()}")
     return values.iloc[0]

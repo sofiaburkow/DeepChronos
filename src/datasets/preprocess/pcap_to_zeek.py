@@ -1,3 +1,5 @@
+"""Run Zeek on the captures: from packets (.pcap) to a log with one line per connection (conn.log)."""
+
 import gzip
 import re
 import shutil
@@ -17,6 +19,7 @@ MIN_ZEEK_VERSION = (7, 1)  # unknown IP transports (ip_proto column) are logged 
 
 @lru_cache(maxsize=1)
 def zeek_version() -> tuple[int, ...]:
+    """The version of the installed Zeek; an error if it is missing or too old."""
     if shutil.which("zeek") is None:
         raise RuntimeError("Zeek not found in PATH, see https://docs.zeek.org/en/current/install.html")
     out = subprocess.run(["zeek", "--version"], capture_output=True, text=True, check=True).stdout
@@ -128,6 +131,7 @@ def _join_logs(logs: dict[int, Path], destination: Path, open_log):
 
 
 def process_darpa(raw_dir, zeek_dir):
+    """Run Zeek on the full capture of DARPA and on the capture of every phase."""
     full_pcaps = list(raw_dir.glob("LLS_DDOS_*.dump"))
     if full_pcaps:
         run_zeek(

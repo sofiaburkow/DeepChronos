@@ -57,6 +57,7 @@ class WindowBatcher:
         drop_last: bool = False,
         generator: Optional[torch.Generator] = None,
     ):
+        """Copy the flows of the dataset to the device; see the class for the arguments."""
         if sampling not in self.SAMPLING:
             raise ValueError(f"sampling must be one of {self.SAMPLING}")
         self.batch_size = int(batch_size)
@@ -76,6 +77,7 @@ class WindowBatcher:
         self.weights = class_balanced_weights(dataset.labels) if sampling == "weighted" else None
 
     def __len__(self) -> int:
+        """Number of batches in an epoch."""
         if self.drop_last:
             return self.num_samples // self.batch_size
         return (self.num_samples + self.batch_size - 1) // self.batch_size
@@ -99,6 +101,7 @@ class WindowBatcher:
         return windows, self.attributes[idx], self.labels[idx]
 
     def __iter__(self) -> Iterator[tuple[torch.Tensor, ...]]:
+        """The batches of one epoch; every call draws a new order (unless sequential)."""
         order = self._epoch_order().to(self.device)
         for i in range(len(self)):
             yield self.gather(order[i * self.batch_size : (i + 1) * self.batch_size])

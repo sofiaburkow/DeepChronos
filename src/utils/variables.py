@@ -1,3 +1,5 @@
+"""The folders of the repository. The data can be elsewhere: set the variable DEEPCHRONOS_DATA_DIR."""
+
 import os
 import sys
 import pathlib

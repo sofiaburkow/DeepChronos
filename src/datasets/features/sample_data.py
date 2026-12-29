@@ -1,3 +1,10 @@
+"""
+Class-balanced subsets of a training split, as used by the original training script.
+
+Not used by src.run: LSTMs are trained with class-balanced batches (src/datasets/batching.py)
+and DeepChronos on all windows.
+"""
+
 import argparse
 from pathlib import Path
 from itertools import product
@@ -65,7 +72,16 @@ def build_target_dict(labels, benign_target, attack_target):
 
 
 def main(data_dir, benign_target, attack_target, seed):
+    """
+    Sample a subset of the training windows and save their indices in
+    <data_dir>/subsets/train_<benign_target>b<attack_target>a.npy.
 
+    Args:
+        data_dir: folder with y_train.npy.
+        benign_target: number of benign windows.
+        attack_target: number of windows of each attack phase.
+        seed: random seed of the sample.
+    """
     y_train = np.load(data_dir / "y_train.npy")
     print("Original dataset size:", len(y_train))
 
@@ -147,4 +163,3 @@ if __name__ == "__main__":
             attack_target=target,
             seed=args.seed,
         )
-    

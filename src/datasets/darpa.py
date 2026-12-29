@@ -31,6 +31,7 @@ class DARPADataset(AttackDataset):
     num_attack_phases = 5
     PORT_ATTRIBUTES = {"sadmind_port": (111, 111), "telnet_port": (23, 23),
                        "privileged_port": (0, 1023), "non_privileged_port": (1024, 65535)}
+    COMPROMISED_AFTER = 4       # phase 5 comes from forged addresses, which have no history of their own
 
     # https://archive.ll.mit.edu/ideval/data/2000/LLS_DDOS_1.0.html
     download_urls = {
@@ -41,6 +42,7 @@ class DARPADataset(AttackDataset):
     VALID_SCENARIOS = ["s1_inside", "s1_dmz"]
 
     def __init__(self, *args, **kwargs):
+        """The arguments of AttackDataset; the scenario must be one of VALID_SCENARIOS."""
         scenario = kwargs.get("scenario", args[0] if args else None)
         if scenario not in self.VALID_SCENARIOS:
             raise ValueError(f"Invalid scenario: {scenario}. Must be one of {self.VALID_SCENARIOS}")
@@ -52,19 +54,24 @@ class DARPADataset(AttackDataset):
 
     @property
     def _sensor(self) -> str:
+        """Which network sensor recorded the scenario: "inside" or "dmz"."""
         return self.scenario.split("_")[-1]  # inside / dmz
 
     @property
     def _full_dump(self) -> Path:
+        """The capture with all the traffic, benign and malicious."""
         return self.raw_path / f"LLS_DDOS_1.0-{self._sensor}.dump"
 
     def _phase_dumps(self) -> list[Path]:
+        """One capture per attack phase, with the traffic of that phase only."""
         return [self.raw_path / f"phase-{i}-tcpdump-out-dump" for i in range(1, self.num_attack_phases + 1)]
 
     def _validate_raw_data(self) -> bool:
+        """Whether all captures are there."""
         return self._full_dump.exists() and all(p.exists() for p in self._phase_dumps())
 
     def _download_dataset(self):
+        """Download the archive of the scenario and keep its captures."""
         self.raw_path.mkdir(parents=True, exist_ok=True)
         archive = self.raw_path / "LLS_DDOS_1.0.tar.gz"
         if not archive.exists():
@@ -84,6 +91,10 @@ class DARPADataset(AttackDataset):
     # ------------------------------------------------------------------
 
     def _run_preprocessing(self):
+        """
+        From the captures to the flows with their attack phases: a flow of the full capture belongs
+        to phase i if it is also in the capture of phase i.
+        """
         expected_logs = [self.zeek_dir / "all_conn.log"] + [
             self.zeek_dir / f"phase{i}_conn.log" for i in range(1, self.num_attack_phases + 1)
         ]

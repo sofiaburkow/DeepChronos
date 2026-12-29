@@ -35,6 +35,7 @@ class FileLock:
     """
 
     def __init__(self, path: Path):
+        """The lock on the file at path, not taken yet (the file is created when it is taken)."""
         self.path = Path(path).absolute()
         self._fd: Optional[int] = None
 
@@ -64,6 +65,7 @@ class FileLock:
             time.sleep(POLL_SECONDS)
 
     def release(self):
+        """Give the lock back; nothing happens if this process does not hold it."""
         if self._fd is None:
             return
         try:
@@ -97,10 +99,12 @@ class FileLock:
             return "unknown"
 
     def __enter__(self) -> "FileLock":
+        """Take the lock, waiting for it if needed: `with FileLock(path): ...`."""
         self.acquire()
         return self
 
     def __exit__(self, *exc_info):
+        """Release the lock, also after an error."""
         self.release()
 
 
@@ -134,6 +138,7 @@ def _sync_folder(path: Path):
 
 
 def _remove(path: Path):
+    """Delete a file, a link or a whole folder, if it exists."""
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path, ignore_errors=True)
     elif path.exists() or path.is_symlink():
@@ -164,4 +169,5 @@ def replace_atomically(path: Path, write: Callable[[Path], None]):
 
 
 def write_text_atomically(path: Path, text: str):
+    """Write a text file whole or not at all (see replace_atomically)."""
     replace_atomically(path, lambda tmp: tmp.write_text(text))

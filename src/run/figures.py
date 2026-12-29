@@ -2,8 +2,8 @@
 Figures of the main table: confusion matrices, and predictions over time (temporal consistency).
 
     uv run python -m src.run.figures                  # every finished model, seed 123
-    uv run python -m src.run.figures --seed 125 --datasets ait
-    uv run python -m src.run.figures --label_set corrected       # the runs on the corrected labels of AIT
+    uv run python -m src.run.figures --train_seed 125 --datasets ait
+    uv run python -m src.run.figures --data_label_set corrected       # the runs on the corrected labels of AIT
 
 Same definitions and style as the paper's figures: the confusion matrix is src/evaluation/plots.py;
 the predictions over time are plot_temp_consistency of notebooks/experiments/logic_study.ipynb. A
@@ -35,7 +35,7 @@ from src.evaluation.temporal import flow_start_times, phase_start_times, tempora
 from src.models import ALLOWED_MODELS
 from src.run.main_table import DATASETS, STUDY, run_dir
 from src.run.train_and_test import run_name
-from src.utils.settings import DEFAULT_SCENARIO, DEFAULT_WINDOW
+from src.utils.settings import DEFAULT_SCENARIO, DEFAULT_WINDOW, add_option
 from src.utils.variables import DEFAULT_DATASETS_FOLDER, DEFAULT_EXPERIMENTS_FOLDER, PATH_REPO
 
 
@@ -135,13 +135,16 @@ def draw_run(dataset: str, flows: pd.DataFrame, flow_idx, y_true, y_pred, title:
 
 
 def main():
+    """Draw the figures of the selected datasets and models (command line)."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=DATASETS)
-    parser.add_argument("--models", nargs="+", default=list(ALLOWED_MODELS), choices=ALLOWED_MODELS)
-    parser.add_argument("--seed", type=int, default=123)
-    parser.add_argument("--label_set", default="original", choices=["original", "corrected"])
-    parser.add_argument("--experiment_dir", type=Path, default=DEFAULT_EXPERIMENTS_FOLDER)
-    parser.add_argument("--out_dir", type=Path, default=PATH_REPO / "reports" / STUDY / "figures")
+    parser.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=DATASETS, help="default: all")
+    parser.add_argument("--models", nargs="+", default=list(ALLOWED_MODELS), choices=ALLOWED_MODELS,
+                        help="default: all")
+    add_option(parser, "seed", type=int, default=123, help="the runs with this seed are drawn")
+    add_option(parser, "label_set", default="original", choices=["original", "corrected"], help="labels of the runs")
+    add_option(parser, "experiment_dir", type=Path, default=DEFAULT_EXPERIMENTS_FOLDER, help="folder of the results")
+    parser.add_argument("--output_figures", dest="out_dir", type=Path, help="folder of the figures",
+                        default=PATH_REPO / "reports" / STUDY / "figures")
     args = parser.parse_args()
     for dataset in args.datasets:
         if args.label_set not in get_dataset_class(dataset).LABEL_SETS:

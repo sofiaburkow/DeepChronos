@@ -27,6 +27,7 @@ Directory layout, per scenario:
         all_flows_labeled.csv                  labeled flows
         all_flows_behavioral.csv               labeled flows + behavioral features
         processed/flows_meta.pkl               per-flow labels + logic features (sorted)
+        processed/orig_bytes.npy               per-flow bytes sent by the source (sorted), made on first use
         processed/<feature_group>/features.npy per-flow network input (float32)
         processed/<feature_group>/feature_names.json, transform.joblib
         processed/w<window>/split_r<ratio>_s<seed>.npz   window start indices per split
@@ -58,6 +59,7 @@ from src.datasets.features.utils import (
     filter_features,
     process_features,
 )
+from src.datasets.history import HISTORIES, known_at, phases_seen
 from src.datasets.preprocess.legacy_order import reference_path, sort_flows
 from src.utils.locks import replace_atomically, write_text_atomically
 from src.utils.variables import DEFAULT_DATASETS_FOLDER
@@ -91,6 +93,9 @@ class AttackDataset(Dataset, ABC):
     PROTOCOL_ATTRIBUTES = ("icmp", "tcp", "udp")
     PORT_ATTRIBUTES: dict[str, tuple[int, int]] = {}  # name -> first and last destination port
 
+    # Phase after which the whole network counts as compromised, for any history (see history.phases_seen)
+    COMPROMISED_AFTER = None
+
     # Bump in a subclass when a change of its processing changes the outputs: existing builds
     # are then rebuilt. Builds without build_info.json count as version 1.
     PIPELINE_VERSION = 1
@@ -108,6 +113,8 @@ class AttackDataset(Dataset, ABC):
         data_mode: str = "torch",
         cleanup: bool = False,
         label_set: str = "original",
+        history: str = "label",
+        history_delay: float = 0.0,
     ):
         """
         Args:
@@ -126,6 +133,10 @@ class AttackDataset(Dataset, ABC):
             label_set: one of LABEL_SETS, the labels that the windows take. The windows, their
                 features and the split are the same with every label set, so that models trained or
                 tested with different labels can be compared window by window.
+            history: one of HISTORIES, where the phases seen before a flow come from ("deeplog" mode):
+                its own label, as in the paper, or the earlier attack flows (see history.py).
+            history_delay: seconds after its start when an attack flow enters the history (at its end,
+                if that comes first); infinity: always at its end.
         """
         if self.dataset_name is None:
             raise NotImplementedError("Subclass must set dataset_name")
@@ -135,6 +146,12 @@ class AttackDataset(Dataset, ABC):
             raise ValueError(f"data_mode must be one of {self.DATA_MODES}, got {data_mode!r}")
         if label_set not in self.LABEL_SETS:
             raise ValueError(f"label_set of {self.dataset_name} must be one of {list(self.LABEL_SETS)}, got {label_set!r}")
+        if history not in HISTORIES:
+            raise ValueError(f"history must be one of {HISTORIES}, got {history!r}")
+        if not history_delay >= 0:
+            raise ValueError(f"history_delay must be 0 or more, got {history_delay}")
+        if history == "label" and history_delay:
+            raise ValueError("history_delay needs a history of earlier flows (address, linked or network)")
 
         self.scenario = scenario
         self.split = split
@@ -144,6 +161,8 @@ class AttackDataset(Dataset, ABC):
         self.seed = seed
         self.data_mode = data_mode
         self.label_set = label_set
+        self.history = history
+        self.history_delay = float(history_delay)
         self.cleanup = cleanup
         self._transform_pipeline = transform_pipeline
 
@@ -159,6 +178,7 @@ class AttackDataset(Dataset, ABC):
         self.behavioral_path = self.data_scenario_path / "all_flows_behavioral.csv"
         self.processed_path = self.data_scenario_path / "processed"
         self.meta_path = self.processed_path / "flows_meta.pkl"
+        self.orig_bytes_path = self.processed_path / "orig_bytes.npy"
         self.feature_path = self.processed_path / self.feature_group
         self.split_path = (
             self.processed_path / f"w{self.window_size}" / f"split_r{self.split_ratio}_s{self.seed}.npz"
@@ -184,10 +204,12 @@ class AttackDataset(Dataset, ABC):
 
     @property
     def num_classes(self) -> int:
+        """Number of classes: benign and one per attack phase."""
         return self.num_attack_phases + 1
 
     @property
     def class_names(self) -> list[str]:
+        """Names of the classes in the order of the labels: "benign", "phase1", "phase2", ..."""
         return ["benign"] + [f"phase{i}" for i in range(1, self.num_attack_phases + 1)]
 
     # ------------------------------------------------------------------
@@ -241,6 +263,7 @@ class AttackDataset(Dataset, ABC):
         write_text_atomically(self.build_info_path, json.dumps({"pipeline_version": self.PIPELINE_VERSION}, indent=2))
 
     def _ensure_directories(self):
+        """Create the folders of the raw data, the Zeek logs and the flows."""
         for path in (self.raw_path, self.zeek_dir, self.flows_dir):
             path.mkdir(parents=True, exist_ok=True)
 
@@ -286,6 +309,7 @@ class AttackDataset(Dataset, ABC):
     # ------------------------------------------------------------------
 
     def load_labeled_flows(self) -> pd.DataFrame:
+        """All flows of the scenario with their labels, before any feature is computed."""
         return pd.read_csv(self.labeled_flows_path)
 
     def _sort_flows(self, df: pd.DataFrame, stage: str) -> pd.DataFrame:
@@ -305,6 +329,7 @@ class AttackDataset(Dataset, ABC):
         return sort_flows(df)
 
     def _compute_behavioral_features(self):
+        """Compute and save the features that count the recent flows of an address."""
         logger.info(f"[{self.dataset_name}] Computing behavioral features (one-off, slow)")
         df_behavioral = compute_behavioral_features(
             self.load_labeled_flows(), sort_flows=lambda df: self._sort_flows(df, "behavioral")
@@ -330,6 +355,13 @@ class AttackDataset(Dataset, ABC):
         replace_atomically(self.meta_path, lambda tmp: df[columns].to_pickle(tmp))
         logger.info(f"[{self.dataset_name}] Saved per-flow metadata to {self.meta_path}")
 
+    def _orig_bytes(self) -> np.ndarray:
+        """Bytes that the source of every flow sent, in the order of flows_meta.pkl (0 where Zeek has no count)."""
+        if not self.orig_bytes_path.exists():
+            sent = pd.to_numeric(self.load_behavioral_features()["orig_bytes"], errors="coerce").fillna(0)
+            replace_atomically(self.orig_bytes_path, lambda tmp: np.save(tmp, sent.to_numpy(dtype=np.int64)))
+        return np.load(self.orig_bytes_path)
+
     def _transform_flows(self, df: pd.DataFrame, pipeline=None):
         """Network input features of every flow: MinMax (numeric) + one-hot (categorical)."""
         feature_list = FEATURE_GROUPS.features(self.feature_group)
@@ -347,6 +379,7 @@ class AttackDataset(Dataset, ABC):
         return np.asarray(processed, dtype=np.float32), pipeline
 
     def _compute_flow_features(self):
+        """Compute and save the network input of every flow, and the transform that made it."""
         logger.info(f"[{self.dataset_name}] Computing '{self.feature_group}' flow features")
         self.feature_path.mkdir(parents=True, exist_ok=True)
         features, pipeline = self._transform_flows(self.load_behavioral_features())
@@ -412,6 +445,7 @@ class AttackDataset(Dataset, ABC):
         self.flow_phases = meta[self.LABEL_SETS[self.label_set]].to_numpy()      # of every flow, not only of the split
         self.labels = self.flow_phases[self.flow_idx]
         self.logic_features = {c: meta[c].to_numpy()[self.flow_idx] for c in meta.columns}
+        self.flow_meta = meta if self.data_mode == "deeplog" and self.history != "label" else None  # of every flow
 
         logger.info(
             f"[{self.dataset_name}/{self.scenario}] {self.split}: {len(self)} windows of "
@@ -421,12 +455,15 @@ class AttackDataset(Dataset, ABC):
 
     @property
     def num_features(self) -> int:
+        """Number of input features of a flow."""
         return int(self.flow_features.shape[1])
 
     def __len__(self) -> int:
+        """Number of windows in the split."""
         return len(self.t)
 
     def window(self, idx: int) -> np.ndarray:
+        """The features of window idx, as an array [w, F]."""
         start = int(self.t[idx])
         return self.flow_features[start : start + self.window_size]
 
@@ -436,6 +473,10 @@ class AttackDataset(Dataset, ABC):
         return self.flow_features[starts[:, None] + np.arange(self.window_size)]
 
     def __getitem__(self, idx: int):
+        """
+        Window idx of the split: (window [w, F], label), and in "deeplog" mode
+        (window, attributes [A], label). The label is that of the last flow of the window.
+        """
         start = int(self.t[idx])
         window = self.features[start : start + self.window_size]
         if self.data_mode == "deeplog":
@@ -447,6 +488,7 @@ class AttackDataset(Dataset, ABC):
     # ------------------------------------------------------------------
 
     def _to_torch(self):
+        """Features of the flows and labels of the windows as tensors."""
         self.features = torch.from_numpy(self.flow_features)
         self.labels = torch.as_tensor(self.labels, dtype=torch.long)
 
@@ -459,8 +501,8 @@ class AttackDataset(Dataset, ABC):
 
     def _flow_attributes(self) -> dict[str, np.ndarray]:
         """Attributes of the last flow of each window, as boolean arrays."""
-        flags = self._phase_flags()
-        attributes = {f"phase{p}_seen": flags[:, p - 1] for p in range(1, self.num_attack_phases)}
+        flags = self._phase_flags() if self.history == "label" else self._history_flags()
+        attributes = {f"phase{p}_seen": flags[:, p - 1] for p in range(1, flags.shape[1] + 1)}
         attributes["home_orig"] = self.logic_features["local_orig"].astype(str) == "T"
         attributes["home_resp"] = self.logic_features["local_resp"].astype(str) == "T"
         protocol = self.logic_features["proto"].astype(str)
@@ -468,7 +510,28 @@ class AttackDataset(Dataset, ABC):
         port = self.logic_features["dport"]
         attributes.update({name: (port >= first) & (port <= last)
                            for name, (first, last) in self.PORT_ATTRIBUTES.items()})
+        if self.history != "label":
+            attributes.update({name: values[self.flow_idx] for name, values in self._sign_attributes().items()})
         return attributes
+
+    def _known_at(self) -> np.ndarray:
+        """When each flow of the recording enters the history."""
+        return known_at(self.flow_meta["start_time"].to_numpy(float), self.flow_meta["end_time"].to_numpy(float),
+                        self.history_delay)
+
+    def _history_flags(self) -> np.ndarray:
+        """
+        [N, P] booleans: the phases seen before the last flow of each window, from the attack flows known
+        by then. All the flows of the recording count, not only those of the split.
+        """
+        meta = self.flow_meta
+        return phases_seen(meta["start_time"].to_numpy(float), self._known_at(), meta["src_ip"].to_numpy(),
+                           meta["dst_ip"].to_numpy(), self.flow_phases, self.history, self.num_attack_phases,
+                           compromised_after=self.COMPROMISED_AFTER)[self.flow_idx]
+
+    def _sign_attributes(self) -> dict[str, np.ndarray]:
+        """Attributes of every flow for the signs that the attack moves on (see rules.py), as boolean arrays."""
+        return {}
 
     def _time_order(self) -> np.ndarray:
         """

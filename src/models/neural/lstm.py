@@ -1,8 +1,18 @@
+"""LSTMs over a window of flows; the last hidden state is classified by a small MLP."""
+
 import torch
 import torch.nn as nn
 
 
 class LSTMClassifier(nn.Module):
+    """
+    One LSTM and an MLP: the "multiclass" baseline, and the detector inside DeepChronos.
+
+    Example:
+        >>> model = LSTMClassifier(input_dim=55, output_dim=5)
+        >>> model(torch.randn(8, 100, 55)).shape        # 8 windows of 100 flows with 55 features
+        torch.Size([8, 5])
+    """
     def __init__(
             self, 
             input_dim, 
@@ -10,6 +20,13 @@ class LSTMClassifier(nn.Module):
             output_dim=2, 
             with_softmax=True
     ):
+        """
+        Args:
+            input_dim: features per flow.
+            hidden_dim: size of the hidden state.
+            output_dim: number of classes.
+            with_softmax: return probabilities; False returns logits, for a cross-entropy loss.
+        """
         super().__init__()
         self.with_softmax = with_softmax
         if with_softmax: # should be False while pretraining
@@ -31,6 +48,7 @@ class LSTMClassifier(nn.Module):
         )
 
     def forward(self, x):
+        """Windows [B, w, F] -> class probabilities (or logits) [B, C]."""
         # x shape: [batch, seq_len, input_dim]
         _, (h_n, _) = self.lstm(x)
         h_last = h_n[-1]              # (batch, hidden_dim)
@@ -40,6 +58,7 @@ class LSTMClassifier(nn.Module):
 
 
 class EnsembleLSTMClassifier(nn.Module):
+    """One LSTM per attack phase, whose last hidden states are joined for one MLP: the ensemble baseline."""
     def __init__(
             self, 
             input_dim, 
@@ -48,6 +67,14 @@ class EnsembleLSTMClassifier(nn.Module):
             hidden_dim=64, 
             with_softmax=True
         ):
+        """
+        Args:
+            input_dim: features per flow.
+            n_networks: number of LSTMs, one per attack phase.
+            output_dim: number of classes, benign included.
+            hidden_dim: size of the hidden state of each LSTM.
+            with_softmax: return probabilities; False returns logits, for a cross-entropy loss.
+        """
         super().__init__()
         self.with_softmax = with_softmax
         if with_softmax: # should be False while pretraining
@@ -73,6 +100,7 @@ class EnsembleLSTMClassifier(nn.Module):
         )
 
     def forward(self, x):
+        """Windows [B, w, F] -> class probabilities (or logits) [B, C]."""
         # x: [batch, seq_len, input_dim]
         features = []
         for lstm in self.lstms:

@@ -37,6 +37,7 @@ import numpy as np
 import pandas as pd
 
 from src.datasets.base import AttackDataset, logger
+from src.datasets.history import appeared_before
 from src.datasets.preprocess.captures import CaptureArchive, capture_files_by_host
 from src.datasets.preprocess.corrected_labels import correct_labels, read_attack_steps, read_dns_queries
 from src.datasets.preprocess.label_flows import label_ait_flows
@@ -71,6 +72,7 @@ def label_phase(label: str) -> int:
 
 
 def _fetch(url: str, destination: Path):
+    """Download a file with curl; the destination appears only once the download is complete."""
     logger.info(f"Downloading {url} -> {destination}")
     replace_atomically(
         destination, lambda tmp: subprocess.run(["curl", "-L", "--fail", "--retry", "3", "-o", str(tmp), url], check=True)
@@ -96,6 +98,13 @@ class AITDataset(AttackDataset):
     num_attack_phases = 4
     LABEL_SETS = {"original": "phase", "corrected": "phase_corrected"}
     PORT_ATTRIBUTES = {"dns_port": (53, 53), "http_port": (80, 80), "https_port": (443, 443)}
+
+    # Sizes in bytes for the signs of the attack (_sign_attributes), chosen on santos only. There the hidden
+    # program that the attacker uploads has 506,567, the other web requests of the attack at most 34,609; most
+    # DNS queries of the leak have 266 to 268, the other DNS queries of the attack at most 129. The rest of the
+    # leak has no size in the Zeek logs (copies without an answer): leak_pair recognises it
+    LARGE_UPLOAD = 100_000
+    LONG_QUERY = 200
 
     # 2: captures concatenated in first-packet order, stable sorts with the tie reference
     # 3: behavioral features computed in the original order of equal-time flows, Zeek with -D
@@ -199,6 +208,7 @@ class AITDataset(AttackDataset):
     }
 
     def __init__(self, *args, **kwargs):
+        """The arguments of AttackDataset; the scenario must be one of VALID_SCENARIOS."""
         scenario = kwargs.get("scenario", args[0] if args else None)
         if scenario not in self.VALID_SCENARIOS:
             raise ValueError(f"Invalid scenario: {scenario}. Must be one of {self.VALID_SCENARIOS}")
@@ -210,6 +220,7 @@ class AITDataset(AttackDataset):
 
     @property
     def netflows_dir(self) -> Path:
+        """Folder of the netflow CSVs, which carry the labels of the AIT authors."""
         return self.raw_path / "netflows"
 
     @property
@@ -223,6 +234,7 @@ class AITDataset(AttackDataset):
         return self.zeek_dir / "captures.json"
 
     def _zeek_log(self, host: str) -> Path:
+        """The Zeek log with the connections that one sensor host recorded."""
         return self.zeek_dir / f"log_{host}_conn.log"
 
     def _derived_outputs(self) -> list[Path]:
@@ -231,6 +243,7 @@ class AITDataset(AttackDataset):
                 self.behavioral_path, self.processed_path]
 
     def _netflows_present(self) -> bool:
+        """Whether all netflow CSVs are there."""
         return all((self.netflows_dir / name).exists() for name in self.netflow_files)
 
     def _validate_raw_data(self) -> bool:
@@ -320,6 +333,7 @@ class AITDataset(AttackDataset):
     # ------------------------------------------------------------------
 
     def _run_preprocessing(self):
+        """From the captures to the flows with their attack phases (step by step below)."""
         labeled_dir = self.interim_path / "labeled"
         labeled_dir.mkdir(parents=True, exist_ok=True)
 
@@ -347,6 +361,7 @@ class AITDataset(AttackDataset):
         self._label_flows_with_attack_phases(sim_path)
 
     def _trim_flows_to_simulation_time(self, unprocessed_path: Path) -> pd.DataFrame:
+        """Keep the flows that start and end within the simulated days of the scenario."""
         sim_start = self.times[self.scenario]["sim_start"]
         sim_end = self.times[self.scenario]["sim_end"]
         df = pd.read_csv(unprocessed_path)
@@ -366,6 +381,10 @@ class AITDataset(AttackDataset):
         return out
 
     def _label_flows_with_attack_phases(self, sim_path: Path) -> pd.DataFrame:
+        """
+        Add the phase of every flow and save the flows: column "phase" from the labels of the AIT
+        authors, and the columns of the corrected labels (see preprocess/corrected_labels.py).
+        """
         # As in the notebook, the phases are added to the re-loaded CSV
         df = pd.read_csv(sim_path)
         df["phase"] = df["label"].apply(label_phase)
@@ -397,6 +416,23 @@ class AITDataset(AttackDataset):
     # ------------------------------------------------------------------
     # Context of the flows for the logic programs
     # ------------------------------------------------------------------
+
+    def _sign_attributes(self) -> dict[str, np.ndarray]:
+        """
+        large_upload: the source sent more than LARGE_UPLOAD bytes; long_query: more than LONG_QUERY (for DNS);
+        leak_pair: a leak flow between the same two addresses is in the history;
+        from_victim: the source received an exploit that is in the history.
+        """
+        meta, sent, known = self.flow_meta, self._orig_bytes(), self._known_at()
+        start, source, target = meta["start_time"].to_numpy(float), meta["src_ip"].to_numpy(), meta["dst_ip"].to_numpy()
+        pairs = (meta["src_ip"] + ">" + meta["dst_ip"]).to_numpy()
+        leaks, exploits = self.flow_phases == 1, self.flow_phases == 3
+        return {
+            "large_upload": sent > self.LARGE_UPLOAD,
+            "long_query": sent > self.LONG_QUERY,
+            "leak_pair": appeared_before(pairs, start, pairs[leaks], known[leaks]),
+            "from_victim": appeared_before(source, start, target[exploits], known[exploits]),
+        }
 
     def _phase_flags(self) -> np.ndarray:
         """

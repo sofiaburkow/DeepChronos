@@ -1,3 +1,10 @@
+"""
+Helpers of the original pipeline: time order, choice and scaling of the features, windows.
+
+AttackDataset (src/datasets/base.py) makes the same windows and the same split without copying
+the flows; build_sequences and temporal_split_windows are kept to show the original way.
+"""
+
 import numpy as np
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder
@@ -92,6 +99,13 @@ def check_phase_coverage(y_phases, split_name, expected_phases={0,1,2,3,4,5}):
 
 
 def build_sequences(df, X, y, window_size, dpl_features):
+    """
+    Every window of window_size consecutive flows, one step apart.
+
+    Returns:
+        A list of dicts: X (features of the window), y (label of its last flow), t (position of
+        its first flow) and one entry per name in dpl_features (value for the last flow).
+    """
     windows = []
 
     for i in range(X.shape[0] - window_size + 1):
@@ -113,6 +127,10 @@ def build_sequences(df, X, y, window_size, dpl_features):
 
 
 def temporal_split_windows(windows, train_ratio, seed):
+    """
+    Split the windows in train and test at random, with the same share of every class in both;
+    each part is then put back in time order.
+    """
     indices = np.arange(len(windows))
 
     train_idx, test_idx = train_test_split(
@@ -137,6 +155,7 @@ def temporal_split_windows(windows, train_ratio, seed):
 
 
 def pack_windows(windows):
+    """From a list of dicts, one per window, to a dict of arrays."""
     keys = windows[0].keys()
 
     return {

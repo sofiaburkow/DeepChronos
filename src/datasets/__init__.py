@@ -23,6 +23,13 @@ DATASETS = {"ait": AITDataset, "darpa": DARPADataset}
 
 
 def get_dataset_class(name: str) -> type[AttackDataset]:
+    """
+    The class of a dataset by its short name.
+
+    Example:
+        >>> get_dataset_class("ait")(scenario="santos", split="test").num_classes
+        5
+    """
     if name not in DATASETS:
         raise ValueError(f"Unknown dataset {name!r}, expected one of {list(DATASETS)}")
     return DATASETS[name]

@@ -1,3 +1,5 @@
+"""From the logs of Zeek (conn.log) to CSV files with one flow per row."""
+
 import argparse
 from pathlib import Path
 import csv
@@ -37,6 +39,7 @@ def parse_conn_log(input_file: Path, output_csv: Path):
 
 
 def _write_conn_csv(input_file: Path, output_csv: Path):
+    """Write the flows of a conn.log as CSV; the end time is start time plus duration."""
     with open(input_file) as f, open(output_csv, "w", newline="") as out:
         writer = csv.writer(out)
 
@@ -112,7 +115,7 @@ def _write_conn_csv(input_file: Path, output_csv: Path):
 
 
 def process_darpa(zeek_dir: Path, flows_dir: Path, overwrite: bool):
-
+    """Convert the log of the full DARPA capture and those of the phases."""
     # ---- Process full capture ----
     all_conn = zeek_dir / "all_conn.log"
     if all_conn.exists():
@@ -130,7 +133,7 @@ def process_darpa(zeek_dir: Path, flows_dir: Path, overwrite: bool):
 
 
 def zeek_csv_to_tstat(input_csv: Path, output_csv: Path):
-
+    """The flows of Zeek with the column names of tstat, and packets and bytes of both directions summed."""
     df = pd.read_csv(input_csv)
 
     flows = pd.DataFrame({
@@ -151,7 +154,7 @@ def zeek_csv_to_tstat(input_csv: Path, output_csv: Path):
     
 
 def process_ait(zeek_dir: Path, flows_dir: Path, overwrite: bool):
-
+    """Convert the log of every sensor host of an AIT scenario to <host>_flows.csv."""
     for conn_file in sorted(zeek_dir.glob("log_*_conn.log")):
         base_name = conn_file.stem[4:-5]  # remove "log_" and "_conn"
         output_csv = flows_dir / f"{base_name}_flows.csv"
@@ -161,15 +164,17 @@ def process_ait(zeek_dir: Path, flows_dir: Path, overwrite: bool):
 
 
 def zeek_to_csv_darpa(zeek_dir: Path, flows_dir: Path, overwrite: bool):
+    """The conversion step of DARPADataset (see process_darpa)."""
     process_darpa(zeek_dir, flows_dir, overwrite)
 
 
 def zeek_to_csv_ait(zeek_dir: Path, flows_dir: Path, overwrite: bool):
+    """The conversion step of AITDataset (see process_ait)."""
     process_ait(zeek_dir, flows_dir, overwrite)
 
 
 def main(dataset: str, scenario: str, overwrite: bool):
-
+    """Convert the logs of one scenario (command line)."""
     if dataset not in ["darpa2000", "aitv2"]:
         raise ValueError(f"Unsupported dataset: {dataset}")
     

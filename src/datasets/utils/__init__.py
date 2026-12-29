@@ -1,3 +1,5 @@
+"""Class-balanced sampling as in the original code; src.run samples with WindowBatcher instead."""
+
 import torch
 import numpy as np
 

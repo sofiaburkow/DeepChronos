@@ -1,3 +1,5 @@
+"""Loss curves and confusion matrices of the original code; the paper's figures are in src/run/figures.py."""
+
 from pathlib import Path
 
 import pandas as pd
@@ -88,6 +90,10 @@ def plot_train_loss_dpl(logger, out_path):
 
 
 def compute_masks(cm, classes):
+    """
+    Which cells of a confusion matrix [predicted, actual] are right, false alarms (benign taken for
+    an attack), missed attacks and attacks given the wrong phase, as four boolean arrays.
+    """
     n = len(classes)
     benign_idx = classes.index("benign")
 
@@ -294,6 +300,7 @@ def plot_confusion_matrix_2x5(
 
 
 def make_dir(experiment_dir, subpath):
+    """The folder experiment_dir/subpath, created if needed."""
     path = Path(experiment_dir) / subpath
     path.mkdir(parents=True, exist_ok=True)
 
@@ -301,7 +308,7 @@ def make_dir(experiment_dir, subpath):
 
 
 def save_plots(experiment_dir, experiment_name, run_id, logger, cm, classes):
-
+    """Save the loss curve and the confusion matrix of a DeepProbLog run."""
     loss_plot_dir = make_dir(experiment_dir, "loss_plots")
     plot_train_loss_dpl(
         logger=logger,

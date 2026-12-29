@@ -1,3 +1,5 @@
+"""Memory and CPU use of a running program over time, for the original training script."""
+
 import time
 import os
 import csv
@@ -7,10 +9,20 @@ from datetime import datetime, timezone
 
 
 def _now_ts():
+    """The current time in UTC as text."""
     return datetime.now().astimezone(timezone.utc).isoformat() + "Z"
 
 
 class SystemMonitor:
+    """
+    Writes the memory and CPU use of this process to a CSV at regular intervals, in the background.
+
+    Example:
+        monitor = SystemMonitor("usage.csv", interval=1.0)
+        monitor.start()
+        ...
+        monitor.stop()
+    """
     def __init__(self, out_csv, interval=1.0, include_gpu=False, gpu_getter=None):
         """
         Background system/process monitor that writes periodic samples to a CSV.
@@ -35,6 +47,7 @@ class SystemMonitor:
         self.process = psutil.Process(os.getpid())
 
     def _sample_once(self):
+        """One row of the CSV: time, memory, CPU and, if asked, the GPU metrics."""
         ts = _now_ts()
         rss = self.process.memory_info().rss
         rss_mb = rss / (1024**2)
@@ -58,6 +71,7 @@ class SystemMonitor:
         return row
 
     def _thread_fn(self):
+        """Write a row per interval until stop is called."""
         first = True
         while not self._stop.wait(self.interval):
             row = self._sample_once()
@@ -74,6 +88,7 @@ class SystemMonitor:
                     writer.writerow(row)
 
     def start(self):
+        """Start writing in a background thread."""
         # warm-up CPU percent internal counter
         try:
             self.process.cpu_percent(interval=None)
@@ -84,6 +99,7 @@ class SystemMonitor:
         self._thread.start()
 
     def stop(self):
+        """Stop writing and wait for the last row."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)

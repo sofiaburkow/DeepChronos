@@ -1,3 +1,5 @@
+"""The neural networks: the two LSTM baselines of the paper, and the LSTM inside DeepChronos."""
+
 import torch.nn as nn
 
 from .lstm import EnsembleLSTMClassifier, LSTMClassifier

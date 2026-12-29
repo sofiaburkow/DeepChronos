@@ -60,6 +60,7 @@ def to_cpu(obj: Any) -> Any:
 
 
 def save_checkpoint(state: dict, path: Path):
+    """Write the state to path; a stop while writing leaves the previous checkpoint."""
     replace_atomically(path, lambda tmp: torch.save(state, tmp))
 
 

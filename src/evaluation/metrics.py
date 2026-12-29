@@ -1,3 +1,5 @@
+"""Metrics from a confusion matrix, and the files in which the original code saves them."""
+
 import json
 from pathlib import Path
 
@@ -145,6 +147,7 @@ def extract_cm(cm):
 
 
 def make_dir(experiment_dir, subpath):
+    """The folder experiment_dir/subpath, created if needed."""
     path = Path(experiment_dir) / subpath
     path.mkdir(parents=True, exist_ok=True)
     
@@ -152,7 +155,7 @@ def make_dir(experiment_dir, subpath):
 
 
 def log_metrics(logger, experiment_dir, experiment_name, run_id, metrics, per_class, inference_times, cm):
-
+    """Write the metrics, inference times and confusion matrix of a DeepProbLog run to its log file."""
     logs_dir = make_dir(experiment_dir, "logs")
     log_file = logs_dir / f"{experiment_name}_{run_id}"
 

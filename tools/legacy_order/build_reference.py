@@ -41,6 +41,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
 
 def in_simulation(df):
+    """Which flows start and end within the simulated days of the scenario."""
     start = pd.to_datetime(df["start_time"], unit="s")
     end = pd.to_datetime(df["end_time"], unit="s")
     return (start >= times["sim_start"]) & (end <= times["sim_end"])

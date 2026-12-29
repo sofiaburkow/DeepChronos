@@ -1,3 +1,10 @@
+"""
+Datasets of the original DeepProbLog code (src/deepproblog), which are the reference for ours.
+
+src.run does not use them: AttackDataset (src/datasets/base.py) gives the same windows, labels
+and flags, as the tests check.
+"""
+
 from pathlib import Path
 from collections import Counter, defaultdict
 import pickle
@@ -60,11 +67,13 @@ class WindowedFlowDataset(torch.utils.data.Dataset):
     """
 
     def __init__(self, X, y):
+        """Keep the windows X (dense or sparse) and the labels y as tensors."""
         self.X = self._to_dense_tensor(X)
         self.y = torch.tensor(y, dtype=torch.long)
 
     @staticmethod
     def _to_dense_tensor(X):
+        """Windows, dense or sparse, as one tensor [n, w, F]."""
         dense = [
             w.toarray() if sp.issparse(w) else np.asarray(w, dtype=np.float32)
             for w in X
@@ -72,9 +81,11 @@ class WindowedFlowDataset(torch.utils.data.Dataset):
         return torch.tensor(np.stack(dense), dtype=torch.float32)
 
     def __len__(self):
+        """Number of windows."""
         return len(self.y)
 
     def __getitem__(self, idx):
+        """Window idx and its label."""
         return self.X[idx], self.y[idx]
     
 
@@ -85,12 +96,15 @@ class FlowTensorSource(torch.utils.data.Dataset):
     """
 
     def __init__(self, X):
+        """Keep the windows X (dense or sparse) as a tensor."""
         self.X = WindowedFlowDataset._to_dense_tensor(X)
 
     def __len__(self):
+        """Number of windows."""
         return len(self.X)
 
     def __getitem__(self, idx):
+        """The window that a DeepProbLog query refers to, by number or as a Prolog constant."""
         if isinstance(idx, tuple):
             idx = idx[0]
 
@@ -116,6 +130,15 @@ class FlowDPLDataset(DPLDataset):
         save_queries: bool = False,       
         queries_file: Path | None = None,   
     ):
+        """
+        Args:
+            labels: phase of every window, 0 for benign.
+            logic_features: attributes of the last flow of every window (addresses, port, ...).
+            split_name: name of the split, and of its tensor source in the queries.
+            logic_file: name of the logic program; it starts with the dataset ("ait_", "darpa_").
+            cache_dir, cache_id: where the examples are saved.
+            save_queries, queries_file: also write the queries to a text file (dump_queries).
+        """
         super().__init__()
 
         print(f"\n Initializing {split_name} dataset...")
@@ -168,10 +191,15 @@ class FlowDPLDataset(DPLDataset):
     
 
     def __len__(self):
+        """Number of queries, one per window."""
         return len(self.data)
 
 
     def _build_dataset_ait(self):
+        """
+        One example per window of AIT, with the flags of the phases already seen. For an attack flow
+        the flags come from its own label; for a benign one, from the earlier flows of its addresses.
+        """
         print("Building AIT-LDS V2 dataset with multi-step logic...")
         data = []
 
@@ -268,6 +296,11 @@ class FlowDPLDataset(DPLDataset):
 
 
     def _build_dataset_darpa(self):
+        """
+        One example per window of DARPA, with the flags of the phases already seen. They come from the
+        earlier flows of its addresses, except that an attack flow never has the flag of its own phase
+        and that after a flow of phase 4 all flags are set (unless the flow is of phase 4).
+        """
         print("Building DARPA 2000 dataset with multi-step logic...")
         data = []
 
@@ -365,6 +398,7 @@ class FlowDPLDataset(DPLDataset):
     
     
     def _corrupt_data(self, data, phase_to_corrupt, corruption_rate, seed):
+        """A copy in which a share of the flows of one phase has lost all its flags."""
         data_corrupted = copy.deepcopy(data)
         
         rng = np.random.default_rng(seed)
@@ -379,6 +413,7 @@ class FlowDPLDataset(DPLDataset):
     
 
     def dump_queries(self):
+        """Write the queries asked so far to queries_file, if save_queries is on."""
         if not self.save_queries:
             return
 
@@ -390,7 +425,7 @@ class FlowDPLDataset(DPLDataset):
 
 
     def to_query(self, i):  
-
+        """The DeepProbLog query of window i: multi_step(X, <flags>, <attributes>, <label>)."""
         ex = self.data[i]
         flags = ex["flags"]
 

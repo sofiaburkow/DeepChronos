@@ -51,6 +51,7 @@ CRACKING = ["online_cracking"]
 
 
 def label_phase(label):
+    """The attack phase of a label, as in the original notebook (0: benign)."""
     if label in EXFIL:
         return 1
     if label in RECON:
